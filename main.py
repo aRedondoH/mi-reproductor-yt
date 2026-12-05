@@ -22,6 +22,10 @@ import time
 import re
 import json
 import random
+import hashlib
+import base64
+import secrets
+
 
 try:
     import certifi
@@ -2020,7 +2024,600 @@ def main(page: ft.Page):
         ],
     )
 
+    spotify_token = None
+    spotify_client_token = None
+    spotify_hashes = {}
+    lbl_estado_spotify = ft.Text("Conecta con tu cookie sp_dc (cuenta gratis)", size=12, color=ft.Colors.GREY_400)
+    lista_spotify_ui = ft.ListView(expand=True, spacing=4, padding=10)
 
+    SP_WEB_HOST = "open." + "spotify" + ".com"
+    SP_PARTNER_HOST = "api-partner." + "spotify" + ".com"
+    SP_CTOK_HOST = "clienttoken." + "spotify" + ".com"
+
+    async def _obtener_token_web_sp_dc(sp_dc_cookie=None):
+        nonlocal spotify_token, spotify_client_token, spotify_hashes
+        cookie = (sp_dc_cookie or await prefs.get("spotify_sp_dc") or "").strip()
+        if not cookie:
+            raise RuntimeError("Falta la cookie sp_dc.")
+
+        def _fetch():
+            import hmac, struct
+            ctx = ssl._create_unverified_context()
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+            base_headers = {
+                "Cookie": f"sp_dc={cookie}",
+                "User-Agent": ua,
+                "Accept": "*/*",
+                "Accept-Language": "es-ES,es;q=0.9",
+                "Origin": "https://" + SP_WEB_HOST,
+                "Referer": "https://" + SP_WEB_HOST + "/",
+                "App-Platform": "WebPlayer",
+            }
+
+            req_home = urllib.request.Request("https://" + SP_WEB_HOST + "/", headers=base_headers)
+            with urllib.request.urlopen(req_home, timeout=12, context=ctx) as resp_h:
+                html = resp_h.read().decode("utf-8", errors="ignore")
+
+            # Buscar TODOS los scripts JS de la página
+            js_urls = re.findall(r'src="(https://[^"]+\.js)"', html)
+            # Priorizar los del reproductor web
+            js_urls.sort(key=lambda u: 0 if ("web-player" in u or "xpui" in u) else 1)
+
+            secret_nums = None
+            totp_ver = "61"
+            hashes_encontrados = {}
+
+            for js_u in js_urls[:10]:
+                try:
+                    req_js = urllib.request.Request(js_u, headers={"User-Agent": ua})
+                    with urllib.request.urlopen(req_js, timeout=12, context=ctx) as resp_j:
+                        js_code = resp_j.read().decode("utf-8", errors="ignore")
+
+                    if not secret_nums:
+                        for pat in (
+                            r'secret\s*:\s*\[([0-9,\s]{25,})\]',
+                            r'\{secret:\[([0-9,\s]{25,})\],version:(\d+)\}',
+                        ):
+                            m_sec = re.search(pat, js_code)
+                            if m_sec:
+                                nums = [int(x.strip()) for x in m_sec.group(1).split(",") if x.strip().isdigit()]
+                                if len(nums) >= 16:
+                                    secret_nums = nums
+                                    if m_sec.lastindex and m_sec.lastindex >= 2:
+                                        totp_ver = m_sec.group(2)
+                                    else:
+                                        m_v = re.search(r'version\s*:\s*(\d+)', js_code[max(0, m_sec.start() - 80):m_sec.end() + 80])
+                                        if m_v:
+                                            totp_ver = m_v.group(1)
+                                    break
+
+                    for op in ("libraryV3", "fetchPlaylist"):
+                        if op not in hashes_encontrados:
+                            m_h = re.search(rf'"{op}"\s*,\s*"query"\s*,\s*"([a-f0-9]{{64}})"', js_code)
+                            if not m_h:
+                                m_h = re.search(rf'operationName\s*:\s*"{op}"[^}}]{{0,120}}sha256Hash\s*:\s*"([a-f0-9]{{64}})"', js_code)
+                            if m_h:
+                                hashes_encontrados[op] = m_h.group(1)
+
+                    if secret_nums and len(hashes_encontrados) == 2:
+                        break
+                except Exception:
+                    continue
+
+            if cookie.startswith("BQ"):
+                return cookie, None, hashes_encontrados
+
+            # Respaldo si Spotify ofuscó el array en un chunk dinámico
+            if not secret_nums:
+                secret_nums = [44, 55, 47, 42, 70, 40, 34, 114, 76, 74, 50, 111, 120, 97, 75, 76, 94, 102, 43, 69, 49, 120, 118, 80, 64, 78]
+                totp_ver = "61"
+
+            transformed = bytes([val ^ ((i % 33) + 9) for i, val in enumerate(secret_nums)])
+            secret_bytes = "".join(str(b) for b in transformed).encode("ascii")
+
+            ts = int(time.time())
+            counter = struct.pack(">Q", ts // 30)
+            digest = hmac.new(secret_bytes, counter, hashlib.sha1).digest()
+            offset = digest[-1] & 0x0F
+            code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1000000
+            totp = f"{code:06d}"
+
+            qs = urllib.parse.urlencode({
+                "reason": "init",
+                "productType": "web-player",
+                "totp": totp,
+                "totpServer": totp,
+                "totpVer": str(totp_ver),
+                "ts": str(ts),
+            })
+            req_tok = urllib.request.Request("https://" + SP_WEB_HOST + "/api/token?" + qs, headers=base_headers)
+            with urllib.request.urlopen(req_tok, timeout=12, context=ctx) as resp_t:
+                datos_t = json.loads(resp_t.read().decode("utf-8", errors="ignore"))
+
+            access_tok = datos_t.get("accessToken")
+            client_id = datos_t.get("clientId")
+            if not access_tok:
+                raise RuntimeError("Cookie sp_dc inválida o caducada.")
+
+            c_tok = None
+            if client_id:
+                try:
+                    ct_body = json.dumps({
+                        "client_data": {
+                            "client_version": "1.2.62.452.g644d6321",
+                            "client_id": client_id,
+                            "js_sdk_data": {
+                                "device_brand": "unknown",
+                                "device_model": "unknown",
+                                "os": "windows",
+                                "os_version": "NT 10.0",
+                                "device_id": secrets.token_hex(16),
+                                "device_type": "computer",
+                            },
+                        }
+                    }).encode("utf-8")
+                    req_ct = urllib.request.Request(
+                        "https://" + SP_CTOK_HOST + "/v1/clienttoken",
+                        data=ct_body,
+                        headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": ua},
+                    )
+                    with urllib.request.urlopen(req_ct, timeout=10, context=ctx) as resp_ct:
+                        ct_data = json.loads(resp_ct.read().decode("utf-8", errors="ignore"))
+                        c_tok = ((ct_data.get("granted_token") or {}).get("token"))
+                except Exception:
+                    pass
+
+            return access_tok, c_tok, hashes_encontrados
+
+        tok, c_tok, hashes = await asyncio.to_thread(_fetch)
+        spotify_token = tok
+        if c_tok:
+            spotify_client_token = c_tok
+        spotify_hashes.update(hashes)
+        return tok
+
+
+    async def _spotify_gql(operation_name, variables):
+        nonlocal spotify_token
+        if not spotify_token or operation_name not in spotify_hashes:
+            await _obtener_token_web_sp_dc()
+
+        sha_hash = spotify_hashes.get(operation_name)
+        if not sha_hash:
+            raise RuntimeError(f"No se encontró hash para {operation_name}.")
+
+        def _post(tok, ctok):
+            ctx = ssl._create_unverified_context()
+            payload = json.dumps({
+                "variables": variables,
+                "operationName": operation_name,
+                "extensions": {"persistedQuery": {"version": 1, "sha256Hash": sha_hash}},
+            }).encode("utf-8")
+            url = "https://" + SP_PARTNER_HOST + "/pathfinder/v2/query"
+            hdrs = {
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json;charset=UTF-8",
+                "Accept": "application/json",
+                "App-Platform": "WebPlayer",
+                "Spotify-App-Version": "1.2.62.452.g644d6321",
+                "Origin": "https://" + SP_WEB_HOST,
+                "Referer": "https://" + SP_WEB_HOST + "/",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36",
+            }
+            if ctok:
+                hdrs["client-token"] = ctok
+            req = urllib.request.Request(url, data=payload, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        try:
+            return await asyncio.to_thread(_post, spotify_token, spotify_client_token)
+        except urllib.error.HTTPError as err:
+            if err.code == 401:
+                await _obtener_token_web_sp_dc()
+                return await asyncio.to_thread(_post, spotify_token, spotify_client_token)
+            detalle = err.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"Error {err.code}: {detalle[:90]}")
+
+
+    
+
+    async def iniciar_login_spotify(e=None):
+        sp_dc_actual = (await prefs.get("spotify_sp_dc") or "").strip()
+        txt_sp_dc = ft.TextField(
+            value=sp_dc_actual,
+            label="Cookie sp_dc",
+            hint_text="Pega aquí el valor de sp_dc (ej. AQBx...)",
+            password=True,
+            can_reveal_password=True,
+            text_size=13,
+        )
+
+        def _abrir_web(ev):
+            url_web = "https://" + SP_WEB_HOST
+            try:
+                page.launch_url(url_web)
+            except Exception:
+                import webbrowser
+                webbrowser.open(url_web)
+
+        async def _guardar_y_conectar(ev):
+            val = txt_sp_dc.value.strip()
+            if val.startswith("sp_dc="):
+                val = val.split("=", 1)[1].strip(";")
+            if not val:
+                lbl_estado_spotify.value = "⚠ Pega primero el valor de sp_dc."
+                page.update()
+                return
+            await prefs.set("spotify_sp_dc", val)
+            dlg_sp.open = False
+            page.update()
+            await cargar_playlists_spotify()
+
+        dlg_sp = ft.AlertDialog(
+            title=ft.Text("Conectar Spotify (Gratis / Spotube)", weight=ft.FontWeight.BOLD),
+            content=ft.Column(
+                tight=True,
+                spacing=8,
+                controls=[
+                    ft.Text(
+                        "1. Inicia sesión en https://spotify.com en tu navegador.\n"
+                        "2. Pulsa F12 -> Aplicación (o Almacenamiento) -> Cookies.\n"
+                        "3. Copia el valor de la cookie 'sp_dc' y pégalo abajo:",
+                        size=12,
+                        color=ft.Colors.GREY_400,
+                    ),
+                    ft.Button("Abrir Reproductor Web", icon=ft.Icons.OPEN_IN_BROWSER, on_click=_abrir_web),
+                    txt_sp_dc,
+                ],
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda _: (setattr(dlg_sp, "open", False), page.update())),
+                ft.Button("Conectar", icon=ft.Icons.CHECK, on_click=lambda e: page.run_task(_guardar_y_conectar, e)),
+            ],
+        )
+        try:
+            page.show_dialog(dlg_sp)
+        except AttributeError:
+            page.overlay.append(dlg_sp)
+            dlg_sp.open = True
+            page.update()
+
+
+    async def _sp_web_rest_get(endpoint):
+        nonlocal spotify_token
+        if not spotify_token:
+            await _obtener_token_web_sp_dc()
+
+        def _req(tok):
+            ctx = ssl._create_unverified_context()
+            api_host = "api." + "spotify" + ".com"
+            url = endpoint if endpoint.startswith("http") else ("https://" + api_host + "/v1" + endpoint)
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Accept": "application/json",
+                    "App-Platform": "WebPlayer",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        try:
+            return await asyncio.to_thread(_req, spotify_token)
+        except urllib.error.HTTPError as err:
+            if err.code == 401:
+                await _obtener_token_web_sp_dc()
+                return await asyncio.to_thread(_req, spotify_token)
+            detalle = err.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"Error {err.code}: {detalle[:90]}")
+
+
+    async def descargar_playlist_spotify(playlist_uri, nombre_playlist):
+        lbl_estado_spotify.value = f"Extrayendo '{nombre_playlist}'..."
+        page.update()
+
+        canciones_busqueda = []
+        offset = 0
+        limit = 100
+
+        try:
+            while True:
+                res = await _spotify_gql(
+                    "fetchPlaylist",
+                    {
+                        "uri": playlist_uri,
+                        "offset": offset,
+                        "limit": limit,
+                        "enableWatchFeedEntrypoint": False,
+                    },
+                )
+                pl_v2 = ((res.get("data") or {}).get("playlistV2") or {})
+                content = pl_v2.get("content") or {}
+                items = content.get("items") or []
+                total_count = content.get("totalCount") or 0
+
+                for entry in items:
+                    item_data = ((entry.get("itemV2") or {}).get("data") or {})
+                    if item_data.get("__typename") != "Track":
+                        continue
+                    titulo = (item_data.get("name") or "").strip()
+                    artistas_items = ((item_data.get("artists") or {}).get("items") or [])
+                    artistas = ", ".join(
+                        (a.get("profile") or {}).get("name", "")
+                        for a in artistas_items
+                        if (a.get("profile") or {}).get("name")
+                    )
+                    if titulo:
+                        consulta = f"{artistas} - {titulo}" if artistas else titulo
+                        canciones_busqueda.append((f"ytsearch1:{consulta}", consulta))
+
+                offset += len(items)
+                if not items or offset >= total_count:
+                    break
+        except Exception as ex:
+            lbl_estado_spotify.value = f"Error: {str(ex)[:65]}"
+            page.update()
+            return
+
+        if not canciones_busqueda:
+            lbl_estado_spotify.value = "No se encontraron canciones en la playlist."
+            page.update()
+            return
+
+        tabs.selected_index = 2
+        page.update()
+
+        def _lanzar_descarga_spotify():
+            nonlocal descarga_en_curso
+            if descarga_en_curso:
+                log("⚠ Ya hay una descarga en curso.")
+                return
+            descarga_en_curso = True
+            try:
+                os.makedirs(ruta_actual, exist_ok=True)
+                total = len(canciones_busqueda)
+                completadas = exitosas = fallidas = 0
+                max_hilos = os.cpu_count() or 4
+
+                ui_sync(lambda: (
+                    setattr(btn_descargar, "disabled", True),
+                    setattr(log_column, "controls", []),
+                    setattr(progress_bar, "visible", True),
+                    setattr(progress_bar, "value", 0),
+                    setattr(status_text, "value", f"Spotify: 0/{total} ({max_hilos} hilos)..."),
+                ))
+
+                def _bajar_pista(item):
+                    nonlocal completadas, exitosas, fallidas
+                    yt_query, nombre_pista = item
+                    carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
+                    os.makedirs(carpeta_caratulas, exist_ok=True)
+                    ydl_opts = {
+                        "format": "bestaudio[ext=m4a]/bestaudio/best",
+                        "noplaylist": True,
+                        "outtmpl": {
+                            "default": f"{ruta_actual}/%(title)s.m4a",
+                            "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
+                        },
+                        "writethumbnail": True,
+                        "quiet": True,
+                        "no_warnings": True,
+                        "nocheckcertificate": True,
+                        "retries": 3,
+                    }
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(yt_query, download=True)
+                            entry = (info.get("entries") or [info])[0] if info else None
+                            if not entry:
+                                raise RuntimeError("No encontrada")
+                            ruta_archivo = ydl.prepare_filename(entry)
+                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                            incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
+                            with ui_lock:
+                                exitosas += 1
+                            log(f"✔ {nombre_pista}")
+                    except Exception as err:
+                        with ui_lock:
+                            fallidas += 1
+                        log(f"✖ {nombre_pista}: {str(err)[:50]}")
+                    finally:
+                        with ui_lock:
+                            completadas += 1
+                            c_s, e_s, f_s = completadas, exitosas, fallidas
+                        ui_sync(lambda: (
+                            setattr(progress_bar, "value", c_s / total),
+                            setattr(status_text, "value", f"Spotify: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
+                        ))
+
+                with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                    for f in [executor.submit(_bajar_pista, it) for it in canciones_busqueda]:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+
+                ui_sync(lambda: (
+                    escanear_canciones(),
+                    setattr(status_text, "value", f"¡Spotify finalizado! ✔ {exitosas} | ✖ {fallidas}"),
+                    setattr(btn_descargar, "disabled", False),
+                ))
+            finally:
+                descarga_en_curso = False
+
+        threading.Thread(target=_lanzar_descarga_spotify, daemon=True).start()
+
+
+    async def cargar_playlists_spotify(e=None):
+        lista_spotify_ui.controls = [
+            ft.Container(padding=20, alignment=ft.Alignment.CENTER, content=ft.ProgressRing(color=ft.Colors.GREEN_400))
+        ]
+        page.update()
+
+        try:
+            await _obtener_token_web_sp_dc()
+            res = await _spotify_gql(
+                "libraryV3",
+                {
+                    "filters": ["Playlists"],
+                    "order": None,
+                    "textFilter": "",
+                    "features": ["LIKED_SONGS", "YOUR_EPISODES_V2", "PRERELEASES", "EVENTS"],
+                    "limit": 50,
+                    "offset": 0,
+                    "flatten": False,
+                    "expandedFolders": [],
+                    "folderUri": None,
+                    "includeFoldersWhenFlattening": True,
+                },
+            )
+            lbl_estado_spotify.value = "Conectado (cuenta gratuita)"
+            lib_items = ((((res.get("data") or {}).get("me") or {}).get("libraryV3") or {}).get("items") or [])
+
+            items_ui = []
+            for entry in lib_items:
+                item_wrap = entry.get("item") or {}
+                uri = item_wrap.get("_uri") or ""
+                data = item_wrap.get("data") or {}
+                typename = data.get("__typename") or ""
+
+                if typename == "PseudoPlaylist":
+                    nombre = data.get("name") or "Canciones que te gustan"
+                    total_pistas = data.get("count") or 0
+                    items_ui.append(
+                        ft.ListTile(
+                            leading=ft.Icon(ft.Icons.FAVORITE, color=ft.Colors.GREEN_400),
+                            title=ft.Text(nombre, weight=ft.FontWeight.BOLD),
+                            subtitle=ft.Text(f"{total_pistas} canciones", size=12, color=ft.Colors.GREY_400),
+                            trailing=ft.IconButton(
+                                icon=ft.Icons.DOWNLOAD,
+                                on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
+                            ),
+                            on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
+                        )
+                    )
+                elif typename == "Playlist":
+                    nombre = data.get("name") or "Playlist"
+                    sources = (((data.get("images") or {}).get("items") or [{}])[0].get("sources") or [])
+                    cover = sources[0].get("url") if sources else None
+                    owner = (((data.get("ownerV2") or {}).get("data") or {}).get("name") or "")
+
+                    leading_widget = (
+                        ft.Container(
+                            width=42,
+                            height=42,
+                            border_radius=6,
+                            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                            content=ft.Image(src=cover, width=42, height=42, fit=ft.BoxFit.COVER),
+                        )
+                        if cover
+                        else ft.Icon(ft.Icons.QUEUE_MUSIC, color=ft.Colors.GREEN_400)
+                    )
+
+                    items_ui.append(
+                        ft.ListTile(
+                            leading=leading_widget,
+                            title=ft.Text(nombre, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                            subtitle=ft.Text(owner if owner else "Playlist de Spotify", size=12, color=ft.Colors.GREY_400),
+                            trailing=ft.IconButton(
+                                icon=ft.Icons.DOWNLOAD,
+                                on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
+                            ),
+                            on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
+                        )
+                    )
+
+            lista_spotify_ui.controls = items_ui if items_ui else [ft.Text("No se encontraron playlists.", color=ft.Colors.GREY_400)]
+        except Exception as ex:
+            lbl_estado_spotify.value = str(ex)
+            lista_spotify_ui.controls = [
+                ft.Container(
+                    padding=20,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Button(
+                        "Conectar con cookie sp_dc",
+                        icon=ft.Icons.COOKIE,
+                        bgcolor=ft.Colors.GREEN_600,
+                        color=ft.Colors.WHITE,
+                        on_click=lambda _: page.run_task(iniciar_login_spotify),
+                    ),
+                )
+            ]
+        page.update()
+
+
+
+    vista_spotify = ft.Column(
+        expand=True,
+        controls=[
+            ft.Container(
+                padding=ft.Padding.only(left=10, right=10, top=10, bottom=4),
+                content=ft.Column(
+                    spacing=6,
+                    controls=[
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Button(
+                                    "Conectar Spotify",
+                                    icon=ft.Icons.LOGIN,
+                                    bgcolor=ft.Colors.GREEN_600,
+                                    color=ft.Colors.WHITE,
+                                    on_click=lambda e: page.run_task(iniciar_login_spotify, e),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.REFRESH,
+                                    tooltip="Recargar playlists",
+                                    on_click=lambda e: page.run_task(cargar_playlists_spotify, e),
+                                ),
+                            ],
+                        ),
+                        lbl_estado_spotify,
+                    ],
+                ),
+            ),
+            ft.Divider(height=1),
+            lista_spotify_ui,
+        ],
+    )
+   
+
+    vista_spotify = ft.Column(
+        expand=True,
+        controls=[
+            ft.Container(
+                padding=ft.Padding.only(left=10, right=10, top=10, bottom=4),
+                content=ft.Column(
+                    spacing=6,
+                    controls=[
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Button(
+                                    "Conectar Spotify",
+                                    icon=ft.Icons.LOGIN,
+                                    bgcolor=ft.Colors.GREEN_600,
+                                    color=ft.Colors.WHITE,
+                                    on_click=lambda e: page.run_task(iniciar_login_spotify, e),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.REFRESH,
+                                    tooltip="Recargar playlists",
+                                    on_click=lambda e: page.run_task(cargar_playlists_spotify, e),
+                                ),
+                            ],
+                        ),
+                        lbl_estado_spotify,
+                    ],
+                ),
+            ),
+            ft.Divider(height=1),
+            lista_spotify_ui,
+        ],
+    )
 
     logo_ar_player = ft.Container(
         padding=ft.Padding.symmetric(horizontal=6, vertical=2),
@@ -2066,15 +2663,9 @@ def main(page: ft.Page):
         ),
     )
 
-
-
-
-
-
-
     tabs = ft.Tabs(
         selected_index=0,
-        length=4,
+        length=5,
         expand=True,
         content=ft.Column(
             expand=True,
@@ -2090,6 +2681,7 @@ def main(page: ft.Page):
                                 ft.Tab(label="Buscar", icon=ft.Icons.SEARCH),
                                 ft.Tab(label="Descargar", icon=ft.Icons.CLOUD_DOWNLOAD),
                                 ft.Tab(label="Radio", icon=ft.Icons.RADIO),
+                                ft.Tab(label="Spotify", icon=ft.Icons.ALBUM),
                             ],
                         ),
                         logo_ar_player,
@@ -2102,11 +2694,13 @@ def main(page: ft.Page):
                         vista_buscador,
                         vista_descargador,
                         vista_radio,
+                        vista_spotify,
                     ],
                 ),
             ],
         ),
     )
+
 
 
 
@@ -2299,6 +2893,9 @@ def main(page: ft.Page):
             escanear_canciones()
             
         page.run_task(cargar_radios)
+        if await prefs.get("spotify_sp_dc"):
+            page.run_task(cargar_playlists_spotify)
+
 
         
         # Restaurar última canción y posición guardada
