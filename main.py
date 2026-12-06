@@ -1224,14 +1224,42 @@ def main(page: ft.Page):
         ], expand=True, spacing=10)
     )
 
+    fuente_busqueda = "youtube"  # Opciones: "youtube" o "spotify"
+
+    def cambiar_fuente_busqueda(e=None):
+        nonlocal fuente_busqueda
+        if fuente_busqueda == "youtube":
+            fuente_busqueda = "spotify"
+            btn_fuente_busqueda.icon = ft.Icons.ALBUM
+            btn_fuente_busqueda.icon_color = ft.Colors.GREEN_400
+            btn_fuente_busqueda.tooltip = "Buscando en Spotify (pulsa para cambiar a YouTube)"
+            busqueda_input.label = "Buscar en Spotify"
+            busqueda_input.hint_text = "Canciones o playlists en Spotify..."
+        else:
+            fuente_busqueda = "youtube"
+            btn_fuente_busqueda.icon = ft.Icons.ONDEMAND_VIDEO
+            btn_fuente_busqueda.icon_color = ft.Colors.RED_400
+            btn_fuente_busqueda.tooltip = "Buscando en YouTube (pulsa para cambiar a Spotify)"
+            busqueda_input.label = "Buscar en YouTube"
+            busqueda_input.hint_text = "Artista, canción o vídeo..."
+        page.update()
+
+    btn_fuente_busqueda = ft.IconButton(
+        icon=ft.Icons.ONDEMAND_VIDEO,
+        icon_color=ft.Colors.RED_400,
+        tooltip="Buscando en YouTube (pulsa para cambiar a Spotify)",
+        on_click=cambiar_fuente_busqueda,
+    )
+
     busqueda_input = ft.TextField(
         label="Buscar en YouTube",
         hint_text="Artista, canción o vídeo...",
         expand=True,
-        on_submit=lambda e: buscar_youtube_click(e),
+        on_submit=lambda e: ejecutar_busqueda(e),
     )
     status_busqueda = ft.Text("Escribe algo para buscar", size=12, color=ft.Colors.GREY_400)
     lista_resultados_yt = ft.ListView(expand=True, spacing=6)
+
 
     async def on_video_position_change(e):
         nonlocal ultimo_guardado_pos
@@ -1345,7 +1373,8 @@ def main(page: ft.Page):
         indice_actual = -1
         if idx_lista is not None:
             indice_video_yt = idx_lista
-        lbl_cancion_actual.value = f"Cargando vídeo: {titulo}..."
+        # Dentro de reproducir_video_youtube, reemplaza la línea de lbl_cancion_actual.value por:
+        lbl_cancion_actual.value = f"Cargando: {titulo}..."
         lbl_video_mini.value = titulo
         slider_progreso.value = 0
         slider_progreso.max = 100
@@ -1354,31 +1383,54 @@ def main(page: ft.Page):
         page.update()
 
         def extraer_stream():
-            fmt = (
-                "best[ext=mp4][vcodec!=none][acodec!=none]/"
-                "best[vcodec!=none][acodec!=none]/"
-                "best"
-            ) if video_player else "bestaudio[ext=m4a]/bestaudio/best"
+            carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
+            os.makedirs(carpeta_cache, exist_ok=True)
+            try:
+                archivos_c = sorted(
+                    [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache)],
+                    key=os.path.getmtime,
+                )
+                for viejo in archivos_c[:-5]:
+                    os.remove(viejo)
+            except Exception:
+                pass
+
             opts = {
-                "format": fmt,
+                "format": "bestaudio[ext=m4a]/best[ext=mp4]/bestaudio/best",
                 "quiet": True,
                 "no_warnings": True,
                 "nocheckcertificate": True,
-                "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+                "default_search": "ytsearch1",
+                "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
             }
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(video_url, download=False)
-                url_directa = info.get("url")
-                headers = info.get("http_headers") or {}
-                if not url_directa and info.get("formats"):
-                    validos = [
-                        f for f in info["formats"]
-                        if f.get("url") and f.get("vcodec") != "none" and f.get("acodec") != "none"
-                    ] or [f for f in info["formats"] if f.get("url")]
-                    if validos:
-                        url_directa = validos[-1]["url"]
-                        headers = validos[-1].get("http_headers") or headers
-                return url_directa, info.get("title", titulo), headers
+                info = ydl.extract_info(video_url, download=True)
+                if info and "entries" in info:
+                    entries = [e for e in (info.get("entries") or []) if e]
+                    if not entries:
+                        return None, titulo, {}
+                    info = entries[0]
+
+                ruta_local = ydl.prepare_filename(info)
+                if not os.path.isfile(ruta_local):
+                    vid_id = info.get("id") or ""
+                    for f in os.listdir(carpeta_cache):
+                        if vid_id and vid_id in f:
+                            ruta_local = os.path.join(carpeta_cache, f)
+                            break
+
+                nombre_archivo = os.path.basename(ruta_local)
+                # En Android usa ruta completa; en Windows/Web usa ruta relativa a assets_dir
+                src_reproductor = (
+                    ruta_local
+                    if os.path.exists("/storage/emulated/0")
+                    else f"/.stream_cache/{nombre_archivo}"
+                )
+                return src_reproductor, info.get("title", titulo), {}
+
+
+
+
 
         try:
             loop = asyncio.get_running_loop()
@@ -1391,35 +1443,49 @@ def main(page: ft.Page):
             lbl_cancion_actual.value = titulo_real
             lbl_video_mini.value = titulo_real
 
+            nonlocal modo_video_yt, playlist_local_cargada
+            modo_video_yt = True
+            es_solo_audio_spotify = video_url.startswith("ytsearch1:")
+
             if video_player:
-                nonlocal playlist_local_cargada
                 playlist_local_cargada = False
                 try:
                     await audio_player.pause()
                 except Exception:
                     pass
-                await video_player.pause()
-                configurar_modo_visual_video(True)
-                video_player.playlist = [ftv.VideoMedia(resource=stream_url, http_headers=headers)]
-                video_player.update()
-                await asyncio.sleep(0.05)
-                await video_player.jump_to(0)
+                try:
+                    await video_player.pause()
+                except Exception:
+                    pass
 
-                
+                configurar_modo_visual_video(not es_solo_audio_spotify)
+                modo_video_yt = True
+                video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
+                video_player.update()
+                await asyncio.sleep(0.1)
+                await video_player.jump_to(0)
+                await video_player.play()
                 esta_reproduciendo = True
                 btn_play_pause.icon = ft.Icons.PAUSE
                 page.update()
-                await video_player.play()
             else:
                 audio_player.src = stream_url
-                page.update()
+                audio_player.update()
+                await asyncio.sleep(0.1)
                 await audio_player.play()
+                esta_reproduciendo = True
+                btn_play_pause.icon = ft.Icons.PAUSE
+                page.update()
 
-            await actualizar_notificacion_bloqueo(titulo_custom=titulo_real)
+            page.run_task(actualizar_notificacion_bloqueo, titulo_custom=titulo_real)
+
+
         except Exception as err:
             lbl_cancion_actual.value = "Error al reproducir vídeo"
-            status_busqueda.value = f"Error: {str(err)[:65]}"
+            msg_err = str(err) or type(err).__name__
+            status_busqueda.value = f"Error: {msg_err[:65]}"
             page.update()
+
 
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
         nonlocal app_en_segundo_plano
@@ -1606,6 +1672,262 @@ def main(page: ft.Page):
 
         page.run_thread(tarea_busqueda)
 
+    async def reproducir_playlist_spotify(playlist_uri, nombre_playlist):
+        nonlocal videos_yt_actuales, indice_video_yt
+        status_busqueda.value = f"Cargando canciones de '{nombre_playlist}'..."
+        page.update()
+
+        canciones_cola = []
+        try:
+            res = await _spotify_gql(
+                "fetchPlaylist",
+                {
+                    "uri": playlist_uri,
+                    "offset": 0,
+                    "limit": 100,
+                    "enableWatchFeedEntrypoint": False,
+                },
+            )
+            items = (((res.get("data") or {}).get("playlistV2") or {}).get("content") or {}).get("items") or []
+            for entry in items:
+                item_data = ((entry.get("itemV2") or {}).get("data") or {})
+                if item_data.get("__typename") != "Track":
+                    continue
+                titulo = (item_data.get("name") or "").strip()
+                artistas_items = ((item_data.get("artists") or {}).get("items") or [])
+                artistas = ", ".join(
+                    (a.get("profile") or {}).get("name", "")
+                    for a in artistas_items
+                    if (a.get("profile") or {}).get("name")
+                )
+                if titulo:
+                    consulta = f"{artistas} - {titulo}" if artistas else titulo
+                    canciones_cola.append((f"ytsearch1:{consulta}", consulta))
+        except Exception as ex:
+            status_busqueda.value = f"Error al abrir playlist: {str(ex)[:60]}"
+            page.update()
+            return
+
+        if not canciones_cola:
+            status_busqueda.value = "La playlist está vacía o no se pudo leer."
+            page.update()
+            return
+
+        videos_yt_actuales = canciones_cola
+        indice_video_yt = 0
+        status_busqueda.value = f"Reproduciendo playlist: {nombre_playlist} ({len(canciones_cola)} pistas)"
+        page.update()
+        v_url, titulo = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, titulo, idx_lista=0)
+
+    async def buscar_spotify_async():
+        nonlocal videos_yt_actuales, indice_video_yt
+        query = busqueda_input.value.strip()
+        if not query:
+            return
+
+        status_busqueda.value = "Buscando canciones y playlists en Spotify..."
+        lista_resultados_yt.controls = []
+        page.update()
+
+        if not spotify_token:
+            try:
+                await _obtener_token_web_sp_dc()
+            except Exception as ex:
+                status_busqueda.value = f"Error sesión Spotify: {str(ex)[:60]}"
+                page.update()
+                return
+
+        def _buscar_catalogo_spotify():
+            ctx = ssl._create_unverified_context()
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+
+            # 1. Buscar playlists reales de Spotify
+            playlists_encontradas = []
+            try:
+                q_ddg = urllib.parse.quote(f"site:{SP_WEB_HOST}/playlist {query}")
+                ddg_host = "html.duckduckgo" + ".com"
+                url_ddg = "https://" + ddg_host + "/html/?q=" + q_ddg
+                req_ddg = urllib.request.Request(url_ddg, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req_ddg, timeout=10, context=ctx) as r_ddg:
+                    html_ddg = r_ddg.read().decode("utf-8", errors="ignore")
+
+                ids_pl = list(dict.fromkeys(re.findall(r'spotify\.com(?:/intl-[a-z]+)?/playlist/([a-zA-Z0-9]{22})', html_ddg)))
+                for pid in ids_pl[:6]:
+                    try:
+                        oembed_url = f"https://{SP_WEB_HOST}/oembed?url=https://{SP_WEB_HOST}/playlist/{pid}"
+                        req_oe = urllib.request.Request(oembed_url, headers={"User-Agent": ua})
+                        with urllib.request.urlopen(req_oe, timeout=6, context=ctx) as r_oe:
+                            oe = json.loads(r_oe.read().decode("utf-8", errors="ignore"))
+                        playlists_encontradas.append({
+                            "data": {
+                                "__typename": "Playlist",
+                                "name": oe.get("title") or "Playlist de Spotify",
+                                "uri": f"spotify:playlist:{pid}",
+                                "ownerV2": {"data": {"name": "Spotify"}},
+                                "images": {"items": [{"sources": [{"url": oe.get("thumbnail_url")}]}]} if oe.get("thumbnail_url") else {"items": []},
+                            }
+                        })
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+            # 2. Buscar canciones en el catálogo musical
+            tracks_encontrados = []
+            try:
+                q_it = urllib.parse.quote(query)
+                it_host = "itunes.apple" + ".com"
+                url_it = "https://" + it_host + "/search?term=" + q_it + "&media=music&entity=song&limit=15"
+                req_it = urllib.request.Request(url_it, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req_it, timeout=10, context=ctx) as r_it:
+                    datos_it = json.loads(r_it.read().decode("utf-8", errors="ignore"))
+                for t in (datos_it.get("results") or []):
+                    cover = (t.get("artworkUrl100") or "").replace("100x100bb", "300x300bb")
+                    tracks_encontrados.append({
+                        "item": {
+                            "data": {
+                                "__typename": "Track",
+                                "name": t.get("trackName") or "Sin título",
+                                "artists": {"items": [{"profile": {"name": t.get("artistName") or ""}}]},
+                                "albumOfTrack": {"coverArt": {"sources": [{"url": cover}]} if cover else {"sources": []}},
+                                "duration": {"totalMilliseconds": t.get("trackTimeMillis") or 0},
+                            }
+                        }
+                    })
+            except Exception:
+                pass
+
+            return {
+                "data": {
+                    "searchV2": {
+                        "playlists": {"items": playlists_encontradas},
+                        "tracksV2": {"items": tracks_encontrados},
+                    }
+                }
+            }
+
+
+        try:
+            res = await asyncio.to_thread(_buscar_catalogo_spotify)
+        except Exception as ex:
+            status_busqueda.value = f"Error al buscar: {str(ex)[:65]}"
+            page.update()
+            return
+
+
+        search_v2 = ((res.get("data") or {}).get("searchV2") or {})
+        nuevos_controles = []
+        nueva_lista_videos = []
+
+        # 1. Playlists de Spotify
+        playlists = ((search_v2.get("playlists") or {}).get("items") or [])
+        for entry in playlists:
+            data = (entry.get("data") or {})
+            if data.get("__typename") != "Playlist":
+                continue
+            nombre = data.get("name") or "Playlist"
+            uri = data.get("uri") or ""
+            owner = (((data.get("ownerV2") or {}).get("data") or {}).get("name") or "Spotify")
+            sources = (((data.get("images") or {}).get("items") or [{}])[0].get("sources") or [])
+            cover = sources[0].get("url") if sources else None
+
+            portada = ft.Container(
+                width=48,
+                height=48,
+                border_radius=6,
+                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                bgcolor=ft.Colors.GREY_800,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Image(src=cover, width=48, height=48, fit=ft.BoxFit.COVER)
+                if cover
+                else ft.Icon(ft.Icons.QUEUE_MUSIC, color=ft.Colors.GREEN_400),
+            )
+
+            nuevos_controles.append(
+                ft.ListTile(
+                    dense=True,
+                    content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
+                    leading=portada,
+                    title=ft.Text(nombre, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    subtitle=ft.Text(f"📑 PLAYLIST • {owner}", size=11, color=ft.Colors.GREEN_300),
+                    on_click=lambda _, u=uri, n=nombre: page.run_task(reproducir_playlist_spotify, u, n),
+                    trailing=ft.IconButton(
+                        icon=ft.Icons.DOWNLOAD,
+                        tooltip="Descargar playlist completa",
+                        on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
+                    ),
+                )
+            )
+
+        # 2. Canciones de Spotify
+        tracks = ((search_v2.get("tracksV2") or {}).get("items") or [])
+        for entry in tracks:
+            item_data = ((entry.get("item") or {}).get("data") or {})
+            if item_data.get("__typename") != "Track":
+                continue
+            titulo = item_data.get("name") or "Sin título"
+            artistas_items = ((item_data.get("artists") or {}).get("items") or [])
+            artistas = ", ".join(
+                (a.get("profile") or {}).get("name", "")
+                for a in artistas_items
+                if (a.get("profile") or {}).get("name")
+            )
+            consulta = f"{artistas} - {titulo}" if artistas else titulo
+            v_url = f"ytsearch1:{consulta}"
+            sources = (((item_data.get("albumOfTrack") or {}).get("coverArt") or {}).get("sources") or [])
+            cover = sources[-1].get("url") if sources else None
+            dur_ms = ((item_data.get("duration") or {}).get("totalMilliseconds") or 0)
+            dur_str = formatear_tiempo(dur_ms)
+
+            idx_vid = len(nueva_lista_videos)
+            nueva_lista_videos.append((v_url, consulta))
+
+            portada = ft.Container(
+                width=48,
+                height=48,
+                border_radius=6,
+                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                bgcolor=ft.Colors.GREY_800,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Image(src=cover, width=48, height=48, fit=ft.BoxFit.COVER)
+                if cover
+                else ft.Icon(ft.Icons.MUSIC_NOTE, color=ft.Colors.GREEN_400),
+            )
+
+            nuevos_controles.append(
+                ft.ListTile(
+                    dense=True,
+                    content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
+                    leading=portada,
+                    title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    subtitle=ft.Text(f"{artistas} • {dur_str}".strip(" •"), size=11, color=ft.Colors.GREY_400),
+                    on_click=lambda _, u=v_url, t=consulta, iv=idx_vid: page.run_task(
+                        reproducir_video_youtube, u, t, iv
+                    ),
+                    trailing=ft.IconButton(
+                        icon=ft.Icons.DOWNLOAD,
+                        tooltip="Descargar canción (.m4a)",
+                        on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, 1),
+                    ),
+                )
+            )
+
+        videos_yt_actuales = nueva_lista_videos
+        indice_video_yt = -1
+        lista_resultados_yt.controls = nuevos_controles
+        status_busqueda.value = f"{len(nuevos_controles)} resultados en Spotify"
+        page.update()
+
+
+
+
+
+    def ejecutar_busqueda(e=None):
+        if fuente_busqueda == "spotify":
+            page.run_task(buscar_spotify_async)
+        else:
+            buscar_youtube_click(e)
 
 
 
@@ -1620,14 +1942,16 @@ def main(page: ft.Page):
         expand=True,
         content=ft.Column([
             ft.Row([
+                btn_fuente_busqueda,
                 busqueda_input,
-                ft.IconButton(icon=ft.Icons.SEARCH, on_click=buscar_youtube_click),
+                ft.IconButton(icon=ft.Icons.SEARCH, on_click=ejecutar_busqueda),
             ]),
             status_busqueda,
             ft.Divider(height=1),
             lista_resultados_yt,
         ], expand=True, spacing=8)
     )
+
 
 
     cruz_trinitaria = ft.Container(
@@ -2027,6 +2351,7 @@ def main(page: ft.Page):
     spotify_token = None
     spotify_client_token = None
     spotify_hashes = {}
+    spotify_app_version = "1.2.62.452.g644d6321"
     lbl_estado_spotify = ft.Text("Conecta con tu cookie sp_dc (cuenta gratis)", size=12, color=ft.Colors.GREY_400)
     lista_spotify_ui = ft.ListView(expand=True, spacing=4, padding=10)
 
@@ -2035,7 +2360,7 @@ def main(page: ft.Page):
     SP_CTOK_HOST = "clienttoken." + "spotify" + ".com"
 
     async def _obtener_token_web_sp_dc(sp_dc_cookie=None):
-        nonlocal spotify_token, spotify_client_token, spotify_hashes
+        nonlocal spotify_token, spotify_client_token, spotify_hashes, spotify_app_version
         cookie = (sp_dc_cookie or await prefs.get("spotify_sp_dc") or "").strip()
         if not cookie:
             raise RuntimeError("Falta la cookie sp_dc.")
@@ -2057,17 +2382,25 @@ def main(page: ft.Page):
             req_home = urllib.request.Request("https://" + SP_WEB_HOST + "/", headers=base_headers)
             with urllib.request.urlopen(req_home, timeout=12, context=ctx) as resp_h:
                 html = resp_h.read().decode("utf-8", errors="ignore")
+            m_ver = re.search(r'"appVersion"\s*:\s*"([^"]+)"', html)
+            ver_actual = m_ver.group(1) if m_ver else "1.2.62.452.g644d6321"
 
-            # Buscar TODOS los scripts JS de la página
-            js_urls = re.findall(r'src="(https://[^"]+\.js)"', html)
-            # Priorizar los del reproductor web
-            js_urls.sort(key=lambda u: 0 if ("web-player" in u or "xpui" in u) else 1)
+            # Obtener también los scripts de la ruta /search para asegurar el chunk de búsqueda
+            try:
+                req_s = urllib.request.Request("https://" + SP_WEB_HOST + "/search", headers=base_headers)
+                with urllib.request.urlopen(req_s, timeout=10, context=ctx) as resp_s:
+                    html += "\n" + resp_s.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+
+            js_urls = list(dict.fromkeys(re.findall(r'src="(https://[^"]+\.js)"', html)))
+            js_urls.sort(key=lambda u: 0 if ("search" in u or "web-player" in u or "xpui" in u) else 1)
 
             secret_nums = None
             totp_ver = "61"
             hashes_encontrados = {}
 
-            for js_u in js_urls[:10]:
+            for js_u in js_urls[:15]:
                 try:
                     req_js = urllib.request.Request(js_u, headers={"User-Agent": ua})
                     with urllib.request.urlopen(req_js, timeout=12, context=ctx) as resp_j:
@@ -2091,21 +2424,54 @@ def main(page: ft.Page):
                                             totp_ver = m_v.group(1)
                                     break
 
-                    for op in ("libraryV3", "fetchPlaylist"):
+                    for op in ("libraryV3", "fetchPlaylist", "searchDesktop", "searchModalResults"):
                         if op not in hashes_encontrados:
                             m_h = re.search(rf'"{op}"\s*,\s*"query"\s*,\s*"([a-f0-9]{{64}})"', js_code)
                             if not m_h:
-                                m_h = re.search(rf'operationName\s*:\s*"{op}"[^}}]{{0,120}}sha256Hash\s*:\s*"([a-f0-9]{{64}})"', js_code)
+                                m_h = re.search(rf'operationName\s*:\s*"{op}"[^}}]{{0,150}}sha256Hash\s*:\s*"([a-f0-9]{{64}})"', js_code)
                             if m_h:
                                 hashes_encontrados[op] = m_h.group(1)
 
-                    if secret_nums and len(hashes_encontrados) == 2:
+                    # Buscar el mapa de chunks de Webpack en web-player / xpui
+                    if "searchDesktop" not in hashes_encontrados and "searchModalResults" not in hashes_encontrados and ("xpui" in js_u or "web-player" in js_u):
+                        base_cdn = js_u.rsplit("/", 1)[0] + "/"
+                        # Extraer todos los pares id:"hash" del mapa de chunks de Webpack
+                        pares_chunks = re.findall(r'(\d+)\s*:\s*["\']([a-f0-9]{8,20})["\']', js_code)
+                        # Filtrar los IDs de chunks cercanos a donde aparece la palabra "search" en el código
+                        ids_cercanos = set()
+                        for m_s in re.finditer(r'["\'][^"\']*search[^"\']*["\']', js_code, re.IGNORECASE):
+                            trozo = js_code[max(0, m_s.start() - 400):m_s.end() + 400]
+                            for cid in re.findall(r'\b(\d{3,6})\b', trozo):
+                                ids_cercanos.add(cid)
+
+                        urls_prioritarias = [f"{base_cdn}{cid}.{h}.js" for cid, h in pares_chunks if cid in ids_cercanos]
+                        for u_ch in dict.fromkeys(urls_prioritarias[:25]):
+                            try:
+                                req_ch = urllib.request.Request(u_ch, headers={"User-Agent": ua})
+                                with urllib.request.urlopen(req_ch, timeout=8, context=ctx) as resp_ch:
+                                    ch_code = resp_ch.read().decode("utf-8", errors="ignore")
+                                for op in ("searchDesktop", "searchModalResults"):
+                                    m_h = re.search(rf'"{op}"\s*,\s*"query"\s*,\s*"([a-f0-9]{{64}})"', ch_code)
+                                    if not m_h:
+                                        m_h = re.search(rf'operationName\s*:\s*"{op}"[^}}]{{0,150}}sha256Hash\s*:\s*"([a-f0-9]{{64}})"', ch_code)
+                                    if m_h:
+                                        hashes_encontrados[op] = m_h.group(1)
+                                if "searchDesktop" in hashes_encontrados or "searchModalResults" in hashes_encontrados:
+                                    break
+                            except Exception:
+                                continue
+
+
+                    if secret_nums and "libraryV3" in hashes_encontrados and ("searchDesktop" in hashes_encontrados or "searchModalResults" in hashes_encontrados):
                         break
                 except Exception:
                     continue
 
+
+
+
             if cookie.startswith("BQ"):
-                return cookie, None, hashes_encontrados
+                return cookie, None, hashes_encontrados, ver_actual
 
             # Respaldo si Spotify ofuscó el array en un chunk dinámico
             if not secret_nums:
@@ -2144,7 +2510,7 @@ def main(page: ft.Page):
                 try:
                     ct_body = json.dumps({
                         "client_data": {
-                            "client_version": "1.2.62.452.g644d6321",
+                            "client_version": ver_actual,
                             "client_id": client_id,
                             "js_sdk_data": {
                                 "device_brand": "unknown",
@@ -2167,14 +2533,17 @@ def main(page: ft.Page):
                 except Exception:
                     pass
 
-            return access_tok, c_tok, hashes_encontrados
+            return access_tok, c_tok, hashes_encontrados, ver_actual
 
-        tok, c_tok, hashes = await asyncio.to_thread(_fetch)
+
+        tok, c_tok, hashes, ver_actual = await asyncio.to_thread(_fetch)
         spotify_token = tok
+        spotify_app_version = ver_actual
         if c_tok:
             spotify_client_token = c_tok
         spotify_hashes.update(hashes)
         return tok
+
 
 
     async def _spotify_gql(operation_name, variables):
@@ -2199,7 +2568,7 @@ def main(page: ft.Page):
                 "Content-Type": "application/json;charset=UTF-8",
                 "Accept": "application/json",
                 "App-Platform": "WebPlayer",
-                "Spotify-App-Version": "1.2.62.452.g644d6321",
+                "Spotify-App-Version": spotify_app_version,
                 "Origin": "https://" + SP_WEB_HOST,
                 "Referer": "https://" + SP_WEB_HOST + "/",
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36",
@@ -2213,11 +2582,13 @@ def main(page: ft.Page):
         try:
             return await asyncio.to_thread(_post, spotify_token, spotify_client_token)
         except urllib.error.HTTPError as err:
-            if err.code == 401:
+            if err.code in (401, 412):
+                spotify_hashes.pop(operation_name, None)
                 await _obtener_token_web_sp_dc()
                 return await asyncio.to_thread(_post, spotify_token, spotify_client_token)
             detalle = err.read().decode("utf-8", errors="ignore")
             raise RuntimeError(f"Error {err.code}: {detalle[:90]}")
+
 
 
     
@@ -2584,40 +2955,6 @@ def main(page: ft.Page):
         ],
     )
    
-
-    vista_spotify = ft.Column(
-        expand=True,
-        controls=[
-            ft.Container(
-                padding=ft.Padding.only(left=10, right=10, top=10, bottom=4),
-                content=ft.Column(
-                    spacing=6,
-                    controls=[
-                        ft.Row(
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            controls=[
-                                ft.Button(
-                                    "Conectar Spotify",
-                                    icon=ft.Icons.LOGIN,
-                                    bgcolor=ft.Colors.GREEN_600,
-                                    color=ft.Colors.WHITE,
-                                    on_click=lambda e: page.run_task(iniciar_login_spotify, e),
-                                ),
-                                ft.IconButton(
-                                    icon=ft.Icons.REFRESH,
-                                    tooltip="Recargar playlists",
-                                    on_click=lambda e: page.run_task(cargar_playlists_spotify, e),
-                                ),
-                            ],
-                        ),
-                        lbl_estado_spotify,
-                    ],
-                ),
-            ),
-            ft.Divider(height=1),
-            lista_spotify_ui,
-        ],
-    )
 
     logo_ar_player = ft.Container(
         padding=ft.Padding.symmetric(horizontal=6, vertical=2),
