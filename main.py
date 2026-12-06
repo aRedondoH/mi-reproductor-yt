@@ -2366,12 +2366,48 @@ def main(page: ft.Page):
     SP_WEB_HOST = "open." + "spotify" + ".com"
     SP_PARTNER_HOST = "api-partner." + "spotify" + ".com"
     SP_CTOK_HOST = "clienttoken." + "spotify" + ".com"
+    
+    
+    ruta_sesion_spotify = os.path.join(raiz_assets, ".spotify_session.json")
 
+    async def _leer_sp_dc_guardado():
+        val = (await prefs.get("spotify_sp_dc") or "").strip()
+        if not val and os.path.isfile(ruta_sesion_spotify):
+            try:
+                with open(ruta_sesion_spotify, "r", encoding="utf-8") as f:
+                    val = (json.load(f).get("sp_dc") or "").strip()
+                if val:
+                    await prefs.set("spotify_sp_dc", val)
+            except Exception:
+                pass
+        return val
+
+    async def _guardar_sp_dc(nuevo_sp_dc):
+        nuevo_sp_dc = (nuevo_sp_dc or "").strip()
+        if not nuevo_sp_dc:
+            return
+        await prefs.set("spotify_sp_dc", nuevo_sp_dc)
+        try:
+            with open(ruta_sesion_spotify, "w", encoding="utf-8") as f:
+                json.dump({"sp_dc": nuevo_sp_dc}, f)
+        except Exception:
+            pass
+   
+    
     async def _obtener_token_web_sp_dc(sp_dc_cookie=None):
         nonlocal spotify_token, spotify_client_token, spotify_hashes, spotify_app_version
-        cookie = (sp_dc_cookie or await prefs.get("spotify_sp_dc") or "").strip()
+        cookie = (sp_dc_cookie or await _leer_sp_dc_guardado()).strip()
         if not cookie:
             raise RuntimeError("Falta la cookie sp_dc.")
+
+        def _extraer_nuevo_sp_dc(resp, actual):
+            for hdr_name, hdr_val in resp.headers.items():
+                if hdr_name.lower() == "set-cookie" and "sp_dc=" in hdr_val:
+                    m = re.search(r"sp_dc=([^;]+)", hdr_val)
+                    if m and m.group(1).strip():
+                        return m.group(1).strip()
+            return actual
+
 
         def _fetch():
             import hmac, struct
@@ -2387,9 +2423,17 @@ def main(page: ft.Page):
                 "App-Platform": "WebPlayer",
             }
 
+            # req_home = urllib.request.Request("https://" + SP_WEB_HOST + "/", headers=base_headers)
+            # with urllib.request.urlopen(req_home, timeout=12, context=ctx) as resp_h:
+                # html = resp_h.read().decode("utf-8", errors="ignore")
+            cookie_actualizada = cookie
+
             req_home = urllib.request.Request("https://" + SP_WEB_HOST + "/", headers=base_headers)
             with urllib.request.urlopen(req_home, timeout=12, context=ctx) as resp_h:
+                cookie_actualizada = _extraer_nuevo_sp_dc(resp_h, cookie_actualizada)
                 html = resp_h.read().decode("utf-8", errors="ignore")
+
+                
             m_ver = re.search(r'"appVersion"\s*:\s*"([^"]+)"', html)
             ver_actual = m_ver.group(1) if m_ver else "1.2.62.452.g644d6321"
 
@@ -2479,7 +2523,8 @@ def main(page: ft.Page):
 
 
             if cookie.startswith("BQ"):
-                return cookie, None, hashes_encontrados, ver_actual
+                return cookie, None, hashes_encontrados, ver_actual, cookie_actualizada
+
 
             # Respaldo si Spotify ofuscó el array en un chunk dinámico
             if not secret_nums:
@@ -2504,9 +2549,16 @@ def main(page: ft.Page):
                 "totpVer": str(totp_ver),
                 "ts": str(ts),
             })
+            
+            # req_tok = urllib.request.Request("https://" + SP_WEB_HOST + "/api/token?" + qs, headers=base_headers)
+            # with urllib.request.urlopen(req_tok, timeout=12, context=ctx) as resp_t:
+                # datos_t = json.loads(resp_t.read().decode("utf-8", errors="ignore"))
+                
             req_tok = urllib.request.Request("https://" + SP_WEB_HOST + "/api/token?" + qs, headers=base_headers)
             with urllib.request.urlopen(req_tok, timeout=12, context=ctx) as resp_t:
+                cookie_actualizada = _extraer_nuevo_sp_dc(resp_t, cookie_actualizada)
                 datos_t = json.loads(resp_t.read().decode("utf-8", errors="ignore"))
+ 
 
             access_tok = datos_t.get("accessToken")
             client_id = datos_t.get("clientId")
@@ -2541,10 +2593,15 @@ def main(page: ft.Page):
                 except Exception:
                     pass
 
-            return access_tok, c_tok, hashes_encontrados, ver_actual
+            return access_tok, c_tok, hashes_encontrados, ver_actual, cookie_actualizada
 
 
-        tok, c_tok, hashes, ver_actual = await asyncio.to_thread(_fetch)
+
+        tok, c_tok, hashes, ver_actual, cookie_nueva = await asyncio.to_thread(_fetch)
+        if cookie_nueva and cookie_nueva != cookie:
+            await _guardar_sp_dc(cookie_nueva)
+
+        
         spotify_token = tok
         spotify_app_version = ver_actual
         if c_tok:
@@ -2628,7 +2685,7 @@ def main(page: ft.Page):
                 lbl_estado_spotify.value = "⚠ Pega primero el valor de sp_dc."
                 page.update()
                 return
-            await prefs.set("spotify_sp_dc", val)
+            await _guardar_sp_dc(val)
             dlg_sp.open = False
             page.update()
             await cargar_playlists_spotify()
@@ -3335,8 +3392,13 @@ def main(page: ft.Page):
         else:
             escanear_canciones()
             
+        # page.run_task(cargar_radios)
+        # if await prefs.get("spotify_sp_dc"):
+            # page.run_task(cargar_playlists_spotify)
         page.run_task(cargar_radios)
-        if await prefs.get("spotify_sp_dc"):
+        if await _leer_sp_dc_guardado():
+            lbl_estado_spotify.value = "Reconectando con Spotify..."
+            page.update()
             page.run_task(cargar_playlists_spotify)
 
 
