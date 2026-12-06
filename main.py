@@ -344,6 +344,10 @@ def main(page: ft.Page):
 
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual()
+            
+        if panel_cola_abierto:
+            actualizar_lista_cola_ui()
+
 
         if not app_en_segundo_plano:
             for pos in (anterior_idx, indice_actual):
@@ -1380,6 +1384,10 @@ def main(page: ft.Page):
         slider_progreso.max = 100
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual(titulo_custom=titulo)
+
+        if panel_cola_abierto:
+            actualizar_lista_cola_ui()
+
         page.update()
 
         def extraer_stream():
@@ -3165,6 +3173,101 @@ def main(page: ft.Page):
         tooltip="Ver lyrics",
         on_click=toggle_panel_lyrics,
     )
+    
+    panel_cola_abierto = False
+    lista_cola_ui = ft.ListView(expand=True, spacing=2)
+
+    def actualizar_lista_cola_ui():
+        lista_cola_ui.controls.clear()
+        if modo_video_yt and videos_yt_actuales:
+            for i, (v_url, titulo) in enumerate(videos_yt_actuales):
+                es_actual = (i == indice_video_yt)
+                lista_cola_ui.controls.append(
+                    ft.ListTile(
+                        dense=True,
+                        content_padding=ft.Padding.symmetric(horizontal=6, vertical=0),
+                        leading=ft.Icon(
+                            ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
+                            size=16,
+                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_500,
+                        ),
+                        title=ft.Text(
+                            f"{i + 1}. {titulo}",
+                            size=12,
+                            weight=ft.FontWeight.BOLD if es_actual else None,
+                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_200,
+                            max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                        on_click=lambda _, u=v_url, t=titulo, iv=i: page.run_task(
+                            reproducir_video_youtube, u, t, iv
+                        ),
+                    )
+                )
+        elif not modo_video_yt and canciones_locales:
+            for i, archivo in enumerate(canciones_locales):
+                es_actual = (i == indice_actual)
+                titulo = os.path.splitext(archivo)[0]
+                lista_cola_ui.controls.append(
+                    ft.ListTile(
+                        dense=True,
+                        content_padding=ft.Padding.symmetric(horizontal=6, vertical=0),
+                        leading=ft.Icon(
+                            ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
+                            size=16,
+                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_500,
+                        ),
+                        title=ft.Text(
+                            f"{i + 1}. {titulo}",
+                            size=12,
+                            weight=ft.FontWeight.BOLD if es_actual else None,
+                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_200,
+                            max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                        on_click=lambda _, idx=i: page.run_task(reproducir_indice, idx),
+                    )
+                )
+        else:
+            lista_cola_ui.controls.append(
+                ft.Text("No hay ninguna lista activa.", size=12, color=ft.Colors.GREY_400)
+            )
+
+    def toggle_panel_cola(e=None):
+        nonlocal panel_cola_abierto, panel_lyrics_abierto
+        panel_cola_abierto = not panel_cola_abierto
+        panel_cola.visible = panel_cola_abierto
+        btn_ver_cola.icon_color = ft.Colors.AMBER_300 if panel_cola_abierto else None
+
+        # Cerrar lyrics si se abre la cola para que no ocupen demasiado alto
+        if panel_cola_abierto and panel_lyrics_abierto:
+            panel_lyrics_abierto = False
+            panel_lyrics.visible = False
+            btn_ver_lyrics.icon = ft.Icons.LYRICS_OUTLINED
+            btn_ver_lyrics.icon_color = None
+
+        if panel_cola_abierto:
+            actualizar_lista_cola_ui()
+        page.update()
+
+    panel_cola = ft.Container(
+        visible=False,
+        height=170,
+        padding=ft.Padding.symmetric(horizontal=6, vertical=6),
+        margin=ft.Margin.only(bottom=6),
+        bgcolor=ft.Colors.BLACK_54,
+        border_radius=8,
+        border=ft.Border.all(1, ft.Colors.GREY_800),
+        content=lista_cola_ui,
+    )
+
+    btn_ver_cola = ft.IconButton(
+        icon=ft.Icons.QUEUE_MUSIC_ROUNDED,
+        icon_size=24,
+        tooltip="Ver lista de reproducción",
+        on_click=toggle_panel_cola,
+    )
+    
 
     barra_reproductor = ft.Container(
         padding=ft.Padding.only(left=14, right=14, top=8, bottom=10),
@@ -3172,6 +3275,7 @@ def main(page: ft.Page):
         border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.GREY_800)),
         content=ft.Column([
             panel_lyrics,
+            panel_cola,
             ft.Row([ft.Container(content=lbl_cancion_actual, expand=True), lbl_tiempo]),
             slider_progreso,
             ft.Row([
@@ -3180,11 +3284,13 @@ def main(page: ft.Page):
                     ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(anterior_cancion, e)),
                     btn_play_pause,
                     ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(siguiente_cancion, e)),
-                ], alignment=ft.MainAxisAlignment.CENTER, spacing=12),
+                    btn_ver_cola,
+                ], alignment=ft.MainAxisAlignment.CENTER, spacing=8),
                 ft.Row([btn_repetir, btn_ver_lyrics], spacing=0, tight=True),
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
         ], spacing=0)
     )
+
 
 
     async def inicializar_app():
