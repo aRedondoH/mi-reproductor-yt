@@ -1372,84 +1372,146 @@ def main(page: ft.Page):
         configurar_modo_visual_video(False)
         page.update()
 
+
+
+    # Añade este diccionario justo encima de async def reproducir_video_youtube:
+    cache_streams_yt = {}
+    
+    cache_streams_yt = {}
+    descargas_en_curso_yt = {}
+
+    def _descargar_a_cache_sync(url_objetivo):
+        ahora = time.monotonic()
+        if url_objetivo in cache_streams_yt:
+            src_cache, tit_cache, expira = cache_streams_yt[url_objetivo]
+            # Comprobar que el archivo sigue existiendo en disco y no caducó
+            ruta_real = os.path.join(raiz_assets, src_cache.lstrip("/")) if src_cache.startswith("/.stream_cache") else src_cache
+            if ahora < expira and os.path.isfile(ruta_real):
+                return src_cache, tit_cache
+
+        carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
+        os.makedirs(carpeta_cache, exist_ok=True)
+        try:
+            archivos_c = sorted(
+                [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache)],
+                key=os.path.getmtime,
+            )
+            for viejo in archivos_c[:-15]:
+                os.remove(viejo)
+        except Exception:
+            pass
+
+        opts = {
+            "format": "bestaudio[ext=m4a]/best[ext=mp4]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "nocheckcertificate": True,
+            "noplaylist": True,
+            "default_search": "ytsearch1",
+            "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url_objetivo, download=True)
+            if info and "entries" in info:
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    return None, ""
+                info = entries[0]
+
+            ruta_local = ydl.prepare_filename(info)
+            if not os.path.isfile(ruta_local):
+                vid_id = info.get("id") or ""
+                for f in os.listdir(carpeta_cache):
+                    if vid_id and vid_id in f:
+                        ruta_local = os.path.join(carpeta_cache, f)
+                        break
+
+            nombre_archivo = os.path.basename(ruta_local)
+            src_reproductor = (
+                ruta_local
+                if os.path.exists("/storage/emulated/0")
+                else f"/.stream_cache/{nombre_archivo}"
+            )
+            titulo_real = info.get("title", "")
+            cache_streams_yt[url_objetivo] = (src_reproductor, titulo_real, time.monotonic() + 14400)
+            return src_reproductor, titulo_real
+
+    async def obtener_archivo_cache_yt(url_objetivo):
+        # Si ya se está precargando esta misma canción en segundo plano, esperar a esa tarea en vez de duplicarla
+        if url_objetivo in descargas_en_curso_yt:
+            return await descargas_en_curso_yt[url_objetivo]
+
+        tarea = asyncio.create_task(asyncio.to_thread(_descargar_a_cache_sync, url_objetivo))
+        descargas_en_curso_yt[url_objetivo] = tarea
+        try:
+            return await tarea
+        finally:
+            descargas_en_curso_yt.pop(url_objetivo, None)
+
+    semaforo_precarga = asyncio.Semaphore(3)
+
+    async def precargar_siguiente_yt():
+        if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
+            return
+        total = len(videos_yt_actuales)
+        indices_siguientes = []
+        for salto in range(1, 5):  # De la +1 a la +4 (pistas 2 a 5)
+            if total > salto:
+                idx = (indice_video_yt + salto) % total
+                if idx not in indices_siguientes:
+                    indices_siguientes.append(idx)
+
+        async def _precargar_con_limite(url_pista):
+            async with semaforo_precarga:
+                await obtener_archivo_cache_yt(url_pista)
+
+        tareas = [
+            _precargar_con_limite(videos_yt_actuales[idx][0])
+            for idx in indices_siguientes
+        ]
+        if tareas:
+            await asyncio.gather(*tareas, return_exceptions=True)
+
+            
+    def limpiar_temporales_stream():
+        carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
+        if os.path.isdir(carpeta_cache):
+            for archivo in os.listdir(carpeta_cache):
+                try:
+                    ruta_f = os.path.join(carpeta_cache, archivo)
+                    if os.path.isfile(ruta_f):
+                        os.remove(ruta_f)
+                except Exception:
+                    pass
+
+
+
     async def reproducir_video_youtube(video_url, titulo, idx_lista=None):
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt
         indice_actual = -1
         if idx_lista is not None:
             indice_video_yt = idx_lista
-        # Dentro de reproducir_video_youtube, reemplaza la línea de lbl_cancion_actual.value por:
+
         lbl_cancion_actual.value = f"Cargando: {titulo}..."
         lbl_video_mini.value = titulo
         slider_progreso.value = 0
         slider_progreso.max = 100
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual(titulo_custom=titulo)
-
         if panel_cola_abierto:
             actualizar_lista_cola_ui()
-
         page.update()
 
-        def extraer_stream():
-            carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
-            os.makedirs(carpeta_cache, exist_ok=True)
-            try:
-                archivos_c = sorted(
-                    [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache)],
-                    key=os.path.getmtime,
-                )
-                for viejo in archivos_c[:-5]:
-                    os.remove(viejo)
-            except Exception:
-                pass
-
-            opts = {
-                "format": "bestaudio[ext=m4a]/best[ext=mp4]/bestaudio/best",
-                "quiet": True,
-                "no_warnings": True,
-                "nocheckcertificate": True,
-                "default_search": "ytsearch1",
-                "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(video_url, download=True)
-                if info and "entries" in info:
-                    entries = [e for e in (info.get("entries") or []) if e]
-                    if not entries:
-                        return None, titulo, {}
-                    info = entries[0]
-
-                ruta_local = ydl.prepare_filename(info)
-                if not os.path.isfile(ruta_local):
-                    vid_id = info.get("id") or ""
-                    for f in os.listdir(carpeta_cache):
-                        if vid_id and vid_id in f:
-                            ruta_local = os.path.join(carpeta_cache, f)
-                            break
-
-                nombre_archivo = os.path.basename(ruta_local)
-                # En Android usa ruta completa; en Windows/Web usa ruta relativa a assets_dir
-                src_reproductor = (
-                    ruta_local
-                    if os.path.exists("/storage/emulated/0")
-                    else f"/.stream_cache/{nombre_archivo}"
-                )
-                return src_reproductor, info.get("title", titulo), {}
-
-
-
-
-
         try:
-            loop = asyncio.get_running_loop()
-            stream_url, titulo_real, headers = await loop.run_in_executor(None, extraer_stream)
+            stream_url, titulo_real = await obtener_archivo_cache_yt(video_url)
             if not stream_url:
-                status_busqueda.value = "No se pudo obtener el vídeo."
+                status_busqueda.value = "No se pudo obtener el audio."
                 page.update()
                 return
 
-            lbl_cancion_actual.value = titulo_real
-            lbl_video_mini.value = titulo_real
+            titulo_final = titulo_real or titulo
+            lbl_cancion_actual.value = titulo_final
+            lbl_video_mini.value = titulo_final
 
             nonlocal modo_video_yt, playlist_local_cargada
             modo_video_yt = True
@@ -1485,14 +1547,15 @@ def main(page: ft.Page):
                 btn_play_pause.icon = ft.Icons.PAUSE
                 page.update()
 
-            page.run_task(actualizar_notificacion_bloqueo, titulo_custom=titulo_real)
-
+            page.run_task(actualizar_notificacion_bloqueo, titulo_custom=titulo_final)
+            page.run_task(precargar_siguiente_yt)
 
         except Exception as err:
-            lbl_cancion_actual.value = "Error al reproducir vídeo"
+            lbl_cancion_actual.value = "Error al reproducir"
             msg_err = str(err) or type(err).__name__
             status_busqueda.value = f"Error: {msg_err[:65]}"
             page.update()
+
 
 
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
@@ -1515,6 +1578,15 @@ def main(page: ft.Page):
 
     page.on_app_lifecycle_state_change = on_lifecycle_change
 
+    def al_cerrar_app(e=None):
+        limpiar_temporales_stream()
+
+    page.on_disconnect = al_cerrar_app
+    if hasattr(page, "window") and hasattr(page.window, "on_event"):
+        def _on_window_event(e):
+            if e.data == "close":
+                limpiar_temporales_stream()
+        page.window.on_event = _on_window_event
 
 
     def buscar_youtube_click(e=None):
@@ -1682,22 +1754,12 @@ def main(page: ft.Page):
 
     async def reproducir_playlist_spotify(playlist_uri, nombre_playlist):
         nonlocal videos_yt_actuales, indice_video_yt
-        status_busqueda.value = f"Cargando canciones de '{nombre_playlist}'..."
+        status_busqueda.value = f"Iniciando '{nombre_playlist}'..."
         page.update()
 
-        canciones_cola = []
-        try:
-            res = await _spotify_gql(
-                "fetchPlaylist",
-                {
-                    "uri": playlist_uri,
-                    "offset": 0,
-                    "limit": 100,
-                    "enableWatchFeedEntrypoint": False,
-                },
-            )
-            items = (((res.get("data") or {}).get("playlistV2") or {}).get("content") or {}).get("items") or []
-            for entry in items:
+        def _parsear_items_playlist(items_raw):
+            resultado = []
+            for entry in items_raw:
                 item_data = ((entry.get("itemV2") or {}).get("data") or {})
                 if item_data.get("__typename") != "Track":
                     continue
@@ -1710,7 +1772,24 @@ def main(page: ft.Page):
                 )
                 if titulo:
                     consulta = f"{artistas} - {titulo}" if artistas else titulo
-                    canciones_cola.append((f"ytsearch1:{consulta}", consulta))
+                    resultado.append((f"ytsearch1:{consulta}", consulta))
+            return resultado
+
+        try:
+            # 1. Pedir solo las primeras 10 canciones para empezar al instante
+            res_inicial = await _spotify_gql(
+                "fetchPlaylist",
+                {
+                    "uri": playlist_uri,
+                    "offset": 0,
+                    "limit": 10,
+                    "enableWatchFeedEntrypoint": False,
+                },
+            )
+            content = (((res_inicial.get("data") or {}).get("playlistV2") or {}).get("content") or {})
+            items_iniciales = content.get("items") or []
+            total_count = content.get("totalCount") or len(items_iniciales)
+            canciones_cola = _parsear_items_playlist(items_iniciales)
         except Exception as ex:
             status_busqueda.value = f"Error al abrir playlist: {str(ex)[:60]}"
             page.update()
@@ -1723,10 +1802,40 @@ def main(page: ft.Page):
 
         videos_yt_actuales = canciones_cola
         indice_video_yt = 0
-        status_busqueda.value = f"Reproduciendo playlist: {nombre_playlist} ({len(canciones_cola)} pistas)"
+        status_busqueda.value = f"Reproduciendo: {nombre_playlist}"
         page.update()
+
+        # 2. Si la playlist tiene más de 10 pistas, cargar el resto en segundo plano
+        async def _cargar_resto_playlist():
+            nonlocal videos_yt_actuales
+            try:
+                res_resto = await _spotify_gql(
+                    "fetchPlaylist",
+                    {
+                        "uri": playlist_uri,
+                        "offset": 10,
+                        "limit": 100,
+                        "enableWatchFeedEntrypoint": False,
+                    },
+                )
+                items_resto = (((res_resto.get("data") or {}).get("playlistV2") or {}).get("content") or {}).get("items") or []
+                nuevas = _parsear_items_playlist(items_resto)
+                if nuevas and videos_yt_actuales[:len(canciones_cola)] == canciones_cola:
+                    videos_yt_actuales.extend(nuevas)
+                    status_busqueda.value = f"Reproduciendo: {nombre_playlist} ({len(videos_yt_actuales)} pistas)"
+                    if panel_cola_abierto:
+                        actualizar_lista_cola_ui()
+                    page.update()
+            except Exception:
+                pass
+
+        if total_count > 10:
+            page.run_task(_cargar_resto_playlist)
+
+        # 3. Arrancar la primera pista inmediatamente
         v_url, titulo = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, titulo, idx_lista=0)
+
 
     async def buscar_spotify_async():
         nonlocal videos_yt_actuales, indice_video_yt
@@ -1991,7 +2100,15 @@ def main(page: ft.Page):
         ),
     )
 
-    lista_radios_ui = ft.ListView(expand=True, spacing=4, padding=10)
+    lista_radios_ui = ft.GridView(
+        expand=True,
+        runs_count=3,
+        max_extent=130,
+        child_aspect_ratio=0.92,
+        spacing=10,
+        run_spacing=10,
+        padding=10,
+    )
     radio_actual_url = None
     radio_actual_nombre = ""
     lbl_estado_radio = ft.Text("Selecciona una emisora para escuchar", size=12, color=ft.Colors.GREY_400)
@@ -2004,6 +2121,27 @@ def main(page: ft.Page):
         border=ft.OutlineInputBorder(border_radius=10),
         on_submit=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value),
     )
+    
+    def actualizar_resaltado_radios():
+        for tarjeta in lista_radios_ui.controls:
+            if not isinstance(tarjeta, ft.Container) or not tarjeta.data:
+                continue
+            es_activa = (tarjeta.data == radio_actual_url)
+            tarjeta.border = ft.Border.all(
+                2 if es_activa else 1,
+                ft.Colors.AMBER_300 if es_activa else ft.Colors.GREY_800,
+            )
+            tarjeta.bgcolor = ft.Colors.AMBER_900 if es_activa else ft.Colors.GREY_900
+            # Mostrar/ocultar el badge de ecualizador en la esquina superior derecha
+            col = tarjeta.content
+            if isinstance(col, ft.Column) and col.controls:
+                stack_logo = col.controls[0].content
+                if isinstance(stack_logo, ft.Stack) and len(stack_logo.controls) > 1:
+                    stack_logo.controls[1].visible = es_activa
+
+
+    
+    
 
     async def reproducir_radio(nombre, stream_url):
         nonlocal modo_video_yt, indice_actual, esta_reproduciendo, playlist_local_cargada
@@ -2023,6 +2161,7 @@ def main(page: ft.Page):
         slider_progreso.max = 100
         esta_reproduciendo = True
         btn_play_pause.icon = ft.Icons.PAUSE
+        actualizar_resaltado_radios()
         page.update()
 
         if video_player:
@@ -2136,19 +2275,80 @@ def main(page: ft.Page):
             for st in emisoras:
                 nombre = (st.get("name") or "Emisora").strip()
                 stream = st.get("url_resolved") or st.get("url")
-                tags = (st.get("tags") or "")[:40]
+                favicon = (st.get("favicon") or "").strip()
                 if not stream:
                     continue
+
+                es_activa = (stream == radio_actual_url)
+
+                icono_emisora = (
+                    ft.Image(
+                        src=favicon,
+                        width=54,
+                        height=54,
+                        fit=ft.BoxFit.CONTAIN,
+                        border_radius=10,
+                    )
+                    if favicon.startswith("http")
+                    else ft.Icon(ft.Icons.RADIO, size=40, color=ft.Colors.RED_400)
+                )
+
+                badge_sonando = ft.Container(
+                    visible=es_activa,
+                    right=0,
+                    bottom=0,
+                    width=20,
+                    height=20,
+                    border_radius=10,
+                    bgcolor=ft.Colors.AMBER_300,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=13, color=ft.Colors.BLACK),
+                )
+
                 items.append(
-                    ft.ListTile(
-                        leading=ft.Icon(ft.Icons.RADIO, color=ft.Colors.RED_400),
-                        title=ft.Text(nombre, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                        subtitle=ft.Text(tags if tags else "Emisión en directo", size=12, color=ft.Colors.GREY_400),
-                        trailing=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.AMBER_300),
+                    ft.Container(
+                        data=stream,
+                        bgcolor=ft.Colors.AMBER_900 if es_activa else ft.Colors.GREY_900,
+                        border=ft.Border.all(
+                            2 if es_activa else 1,
+                            ft.Colors.AMBER_300 if es_activa else ft.Colors.GREY_800,
+                        ),
+                        border_radius=12,
+                        padding=8,
+                        ink=True,
                         on_click=lambda e, n=nombre, u=stream: page.run_task(reproducir_radio, n, u),
+                        content=ft.Column(
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            spacing=6,
+                            controls=[
+                                ft.Container(
+                                    width=58,
+                                    height=58,
+                                    border_radius=10,
+                                    bgcolor=ft.Colors.BLACK_38,
+                                    alignment=ft.Alignment.CENTER,
+                                    content=ft.Stack([
+                                        ft.Container(alignment=ft.Alignment.CENTER, content=icono_emisora),
+                                        badge_sonando,
+                                    ]),
+                                ),
+                                ft.Text(
+                                    nombre,
+                                    size=11,
+                                    weight=ft.FontWeight.W_600,
+                                    text_align=ft.TextAlign.CENTER,
+                                    max_lines=2,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            ],
+                        ),
                     )
                 )
             lista_radios_ui.controls = items if items else [ft.Text("No se encontraron emisoras.", color=ft.Colors.GREY_400)]
+
+
+
         except Exception as ex:
             lista_radios_ui.controls = [ft.Text(f"Error cargando emisoras: {ex}", color=ft.Colors.RED_400)]
         page.update()
@@ -3351,6 +3551,7 @@ def main(page: ft.Page):
 
 
     async def inicializar_app():
+        limpiar_temporales_stream()
         try:
             await permisos.request(fph.Permission.MANAGE_EXTERNAL_STORAGE)
             await permisos.request(fph.Permission.AUDIO)
@@ -3436,7 +3637,17 @@ def main(page: ft.Page):
 
 raiz_assets = "/storage/emulated/0" if os.path.exists("/storage/emulated/0") else os.path.abspath("descargas")
 os.makedirs(raiz_assets, exist_ok=True)
-ft.run(main, assets_dir=raiz_assets)
+try:
+    ft.run(main, assets_dir=raiz_assets)
+finally:
+    carpeta_cache_final = os.path.join(raiz_assets, ".stream_cache")
+    if os.path.isdir(carpeta_cache_final):
+        for f in os.listdir(carpeta_cache_final):
+            try:
+                os.remove(os.path.join(carpeta_cache_final, f))
+            except Exception:
+                pass
+
 
 
 
