@@ -1,7 +1,7 @@
 [project]
-name = "descargador-reproductor"
+name = "ar-player"
 version = "1.0.0"
-description = "Descargador y reproductor local"
+description = "AR Player - Descargador y reproductor local"
 requires-python = ">=3.10"
 dependencies = [
     "flet>=1.1.0",
@@ -14,9 +14,15 @@ dependencies = [
     "mutagen",
 ]
 
+[tool.flet]
+org = "com.arh"
+product = "AR Player"
+company = "ARH"
+copyright = "Copyright (C) 2026 by ARH"
 
+[tool.flet.app]
+path = "."
 
-# Permisos necesarios para Android (Internet, Almacenamiento, Audio y Notificaciones)
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
 "android.permission.POST_NOTIFICATIONS" = true
@@ -29,5 +35,8 @@ dependencies = [
 "android.permission.MANAGE_EXTERNAL_STORAGE" = true
 "android.permission.VIBRATE" = true
 "android.permission.RECEIVE_BOOT_COMPLETED" = true
+
+
+
 
 

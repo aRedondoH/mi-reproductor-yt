@@ -13,7 +13,7 @@ import threading
 import os
 import flet_audio as fta
 import flet_permission_handler as fph
-import flet_notifications as ftn  # <-- AÑADIR ARRIBA (requiere: pip install flet-notifications)
+import flet_notifications as ftn  
 import asyncio
 import urllib.parse
 import urllib.request
@@ -399,7 +399,7 @@ def main(page: ft.Page):
                     btn_play_pause.icon = ft.Icons.PAUSE
                     if not app_en_segundo_plano:
                         page.update()
-
+                registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
                 await actualizar_notificacion_bloqueo()
             finally:
                 await asyncio.sleep(0.25)
@@ -438,13 +438,6 @@ def main(page: ft.Page):
     modo_aleatorio = False
     modo_repetir = "all"  # Opciones: "all" (lista), "one" (una), "none" (no repetir)
 
-    def toggle_aleatorio(e=None):
-        nonlocal modo_aleatorio
-        modo_aleatorio = not modo_aleatorio
-        btn_aleatorio.icon_color = ft.Colors.AMBER_300 if modo_aleatorio else ft.Colors.GREY_500
-        btn_aleatorio.tooltip = "Aleatorio: Activado" if modo_aleatorio else "Aleatorio: Desactivado"
-        page.run_task(prefs.set, "modo_aleatorio", modo_aleatorio)
-        page.update()
 
     def toggle_repetir(e=None):
         nonlocal modo_repetir
@@ -467,13 +460,8 @@ def main(page: ft.Page):
         page.run_task(prefs.set, "modo_repetir", modo_repetir)
         page.update()
 
-    btn_aleatorio = ft.IconButton(
-        icon=ft.Icons.SHUFFLE_ROUNDED,
-        icon_size=22,
-        icon_color=ft.Colors.GREY_500,
-        tooltip="Aleatorio: Desactivado",
-        on_click=toggle_aleatorio,
-    )
+    
+
 
     btn_repetir = ft.IconButton(
         icon=ft.Icons.REPEAT_ROUNDED,
@@ -1195,7 +1183,7 @@ def main(page: ft.Page):
 
     btn_descargar = ft.Button("Descargar Todo", icon=ft.Icons.DOWNLOAD, on_click=iniciar_click)
 
-    # escanear_canciones()  # <-- AÑADIR ANTES DE page.add
+    # escanear_canciones()  
     btn_caratulas = ft.Button("Carátulas", icon=ft.Icons.IMAGE_SEARCH, on_click=iniciar_descarga_caratulas)
     btn_lyrics = ft.Button("Lyrics", icon=ft.Icons.LYRICS, on_click=iniciar_descarga_lyrics)
 
@@ -1547,6 +1535,7 @@ def main(page: ft.Page):
                 btn_play_pause.icon = ft.Icons.PAUSE
                 page.update()
 
+            registrar_en_historial(titulo_final, "stream", video_url)
             page.run_task(actualizar_notificacion_bloqueo, titulo_custom=titulo_final)
             page.run_task(precargar_siguiente_yt)
 
@@ -2176,6 +2165,7 @@ def main(page: ft.Page):
             audio_player.update()
             await audio_player.play()
 
+        registrar_en_historial(f"📻 {nombre}", "radio", stream_url)
         await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
 
     async def configurar_token_audd(e=None):
@@ -2560,6 +2550,7 @@ def main(page: ft.Page):
     spotify_client_token = None
     spotify_hashes = {}
     spotify_app_version = "1.2.62.452.g644d6321"
+    playlists_spotify_cargadas = []  
     lbl_estado_spotify = ft.Text("Conecta con tu cookie sp_dc (cuenta gratis)", size=12, color=ft.Colors.GREY_400)
     lista_spotify_ui = ft.ListView(expand=True, spacing=4, padding=10)
 
@@ -3085,9 +3076,153 @@ def main(page: ft.Page):
                 descarga_en_curso = False
 
         threading.Thread(target=_lanzar_descarga_spotify, daemon=True).start()
+        
+    async def descargar_todas_playlists_spotify(e=None):
+        if not playlists_spotify_cargadas:
+            lbl_estado_spotify.value = "⚠ No hay playlists cargadas para descargar."
+            page.update()
+            return
+
+        lbl_estado_spotify.value = f"Extrayendo {len(playlists_spotify_cargadas)} playlists..."
+        page.update()
+
+        todas_las_canciones = []
+        vistos = set()
+
+        for uri, nombre in list(playlists_spotify_cargadas):
+            offset = 0
+            limit = 100
+            try:
+                while True:
+                    res = await _spotify_gql(
+                        "fetchPlaylist",
+                        {
+                            "uri": uri,
+                            "offset": offset,
+                            "limit": limit,
+                            "enableWatchFeedEntrypoint": False,
+                        },
+                    )
+                    pl_v2 = ((res.get("data") or {}).get("playlistV2") or {})
+                    content = pl_v2.get("content") or {}
+                    items = content.get("items") or []
+                    total_count = content.get("totalCount") or 0
+
+                    for entry in items:
+                        item_data = ((entry.get("itemV2") or {}).get("data") or {})
+                        if item_data.get("__typename") != "Track":
+                            continue
+                        titulo = (item_data.get("name") or "").strip()
+                        artistas_items = ((item_data.get("artists") or {}).get("items") or [])
+                        artistas = ", ".join(
+                            (a.get("profile") or {}).get("name", "")
+                            for a in artistas_items
+                            if (a.get("profile") or {}).get("name")
+                        )
+                        if titulo:
+                            consulta = f"{artistas} - {titulo}" if artistas else titulo
+                            if consulta not in vistos:
+                                vistos.add(consulta)
+                                todas_las_canciones.append((f"ytsearch1:{consulta}", consulta))
+
+                    offset += len(items)
+                    if not items or offset >= total_count:
+                        break
+            except Exception:
+                continue
+
+        if not todas_las_canciones:
+            lbl_estado_spotify.value = "No se pudieron extraer canciones."
+            page.update()
+            return
+
+        tabs.selected_index = 2
+        page.update()
+
+        def _lanzar_descarga_masiva():
+            nonlocal descarga_en_curso
+            if descarga_en_curso:
+                log("⚠ Ya hay una descarga en curso.")
+                return
+            descarga_en_curso = True
+            try:
+                os.makedirs(ruta_actual, exist_ok=True)
+                total = len(todas_las_canciones)
+                completadas = exitosas = fallidas = 0
+                max_hilos = os.cpu_count() or 4
+
+                ui_sync(lambda: (
+                    setattr(btn_descargar, "disabled", True),
+                    setattr(log_column, "controls", []),
+                    setattr(progress_bar, "visible", True),
+                    setattr(progress_bar, "value", 0),
+                    setattr(status_text, "value", f"Spotify Total: 0/{total} ({max_hilos} hilos)..."),
+                ))
+
+                def _bajar_pista(item):
+                    nonlocal completadas, exitosas, fallidas
+                    yt_query, nombre_pista = item
+                    carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
+                    os.makedirs(carpeta_caratulas, exist_ok=True)
+                    ydl_opts = {
+                        "format": "bestaudio[ext=m4a]/bestaudio/best",
+                        "noplaylist": True,
+                        "outtmpl": {
+                            "default": f"{ruta_actual}/%(title)s.m4a",
+                            "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
+                        },
+                        "writethumbnail": True,
+                        "quiet": True,
+                        "no_warnings": True,
+                        "nocheckcertificate": True,
+                        "retries": 3,
+                    }
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(yt_query, download=True)
+                            entry = (info.get("entries") or [info])[0] if info else None
+                            if not entry:
+                                raise RuntimeError("No encontrada")
+                            ruta_archivo = ydl.prepare_filename(entry)
+                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                            incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
+                            with ui_lock:
+                                exitosas += 1
+                            log(f"✔ {nombre_pista}")
+                    except Exception as err:
+                        with ui_lock:
+                            fallidas += 1
+                        log(f"✖ {nombre_pista}: {str(err)[:50]}")
+                    finally:
+                        with ui_lock:
+                            completadas += 1
+                            c_s, e_s, f_s = completadas, exitosas, fallidas
+                        ui_sync(lambda: (
+                            setattr(progress_bar, "value", c_s / total),
+                            setattr(status_text, "value", f"Spotify Total: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
+                        ))
+
+                with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                    for f in [executor.submit(_bajar_pista, it) for it in todas_las_canciones]:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+
+                ui_sync(lambda: (
+                    escanear_canciones(),
+                    setattr(status_text, "value", f"¡Todas las listas descargadas! ✔ {exitosas} | ✖ {fallidas}"),
+                    setattr(btn_descargar, "disabled", False),
+                ))
+            finally:
+                descarga_en_curso = False
+
+        threading.Thread(target=_lanzar_descarga_masiva, daemon=True).start()
 
 
     async def cargar_playlists_spotify(e=None):
+        nonlocal playlists_spotify_cargadas  
+        playlists_spotify_cargadas = []      
         lista_spotify_ui.controls = [
             ft.Container(padding=20, alignment=ft.Alignment.CENTER, content=ft.ProgressRing(color=ft.Colors.GREEN_400))
         ]
@@ -3123,6 +3258,8 @@ def main(page: ft.Page):
                 if typename == "PseudoPlaylist":
                     nombre = data.get("name") or "Canciones que te gustan"
                     total_pistas = data.get("count") or 0
+                    if uri:
+                        playlists_spotify_cargadas.append((uri, nombre))
                     items_ui.append(
                         ft.ListTile(
                             leading=ft.Icon(ft.Icons.FAVORITE, color=ft.Colors.GREEN_400),
@@ -3130,13 +3267,16 @@ def main(page: ft.Page):
                             subtitle=ft.Text(f"{total_pistas} canciones", size=12, color=ft.Colors.GREY_400),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
+                                tooltip="Descargar playlist",
                                 on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
                             ),
-                            on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
+                            on_click=lambda _, u=uri, n=nombre: page.run_task(reproducir_playlist_spotify, u, n),  # <-- CAMBIADO
                         )
                     )
                 elif typename == "Playlist":
                     nombre = data.get("name") or "Playlist"
+                    if uri:
+                        playlists_spotify_cargadas.append((uri, nombre))
                     sources = (((data.get("images") or {}).get("items") or [{}])[0].get("sources") or [])
                     cover = sources[0].get("url") if sources else None
                     owner = (((data.get("ownerV2") or {}).get("data") or {}).get("name") or "")
@@ -3160,13 +3300,18 @@ def main(page: ft.Page):
                             subtitle=ft.Text(owner if owner else "Playlist de Spotify", size=12, color=ft.Colors.GREY_400),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
+                                tooltip="Descargar playlist",
                                 on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
                             ),
-                            on_click=lambda _, u=uri, n=nombre: page.run_task(descargar_playlist_spotify, u, n),
+                            on_click=lambda _, u=uri, n=nombre: page.run_task(reproducir_playlist_spotify, u, n),  # <-- CAMBIADO
                         )
                     )
 
             lista_spotify_ui.controls = items_ui if items_ui else [ft.Text("No se encontraron playlists.", color=ft.Colors.GREY_400)]
+
+
+
+
         except Exception as ex:
             lbl_estado_spotify.value = str(ex)
             lista_spotify_ui.controls = [
@@ -3196,13 +3341,26 @@ def main(page: ft.Page):
                     controls=[
                         ft.Row(
                             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            wrap=True,
                             controls=[
-                                ft.Button(
-                                    "Conectar Spotify",
-                                    icon=ft.Icons.LOGIN,
-                                    bgcolor=ft.Colors.GREEN_600,
-                                    color=ft.Colors.WHITE,
-                                    on_click=lambda e: page.run_task(iniciar_login_spotify, e),
+                                ft.Row(
+                                    spacing=6,
+                                    controls=[
+                                        ft.Button(
+                                            "Conectar Spotify",
+                                            icon=ft.Icons.LOGIN,
+                                            bgcolor=ft.Colors.GREEN_600,
+                                            color=ft.Colors.WHITE,
+                                            on_click=lambda e: page.run_task(iniciar_login_spotify, e),
+                                        ),
+                                        ft.Button(
+                                            "Descargar todas",
+                                            icon=ft.Icons.DOWNLOAD_FOR_OFFLINE,
+                                            bgcolor=ft.Colors.GREY_800,
+                                            color=ft.Colors.GREEN_300,
+                                            on_click=lambda e: page.run_task(descargar_todas_playlists_spotify, e),
+                                        ),
+                                    ],
                                 ),
                                 ft.IconButton(
                                     icon=ft.Icons.REFRESH,
@@ -3211,6 +3369,7 @@ def main(page: ft.Page):
                                 ),
                             ],
                         ),
+
                         lbl_estado_spotify,
                     ],
                 ),
@@ -3220,6 +3379,460 @@ def main(page: ft.Page):
         ],
     )
    
+    ruta_historial = os.path.join(raiz_assets, ".historial_reproduccion.json")
+    historial_reproduccion = []
+    lista_historial_ui = ft.ListView(expand=True, spacing=4, padding=10)
+
+    def _cargar_historial_disco():
+        nonlocal historial_reproduccion
+        if os.path.isfile(ruta_historial):
+            try:
+                with open(ruta_historial, "r", encoding="utf-8") as f:
+                    datos = json.load(f)
+                    if isinstance(datos, list):
+                        historial_reproduccion = datos
+            except Exception:
+                historial_reproduccion = []
+
+    def _guardar_historial_disco():
+        try:
+            with open(ruta_historial, "w", encoding="utf-8") as f:
+                json.dump(historial_reproduccion[:150], f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def actualizar_lista_historial_ui():
+        lista_historial_ui.controls.clear()
+        if not historial_reproduccion:
+            lista_historial_ui.controls.append(
+                ft.Container(
+                    padding=20,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Text("Aún no has reproducido ninguna canción.", color=ft.Colors.GREY_400, size=13),
+                )
+            )
+            return
+
+        for item in historial_reproduccion:
+            titulo = item.get("titulo", "Desconocido")
+            tipo = item.get("tipo", "local")
+            recurso = item.get("recurso", "")
+            fecha = item.get("fecha", "")
+
+            if tipo == "local":
+                icono = ft.Icon(ft.Icons.MUSIC_NOTE, color=ft.Colors.AMBER_300)
+                sub = f"Local • {fecha}"
+            elif tipo == "radio":
+                icono = ft.Icon(ft.Icons.RADIO, color=ft.Colors.RED_400)
+                sub = f"Radio • {fecha}"
+            else:
+                icono = ft.Icon(ft.Icons.ONDEMAND_VIDEO, color=ft.Colors.GREEN_400)
+                sub = f"Streaming • {fecha}"
+
+            async def _reproducir_desde_historial(_, t=titulo, tp=tipo, rec=recurso):
+                if tp == "local":
+                    carpeta_item = os.path.dirname(rec)
+                    archivo_item = os.path.basename(rec)
+                    if os.path.isfile(rec):
+                        if carpeta_item != ruta_actual:
+                            establecer_carpeta(carpeta_item)
+                        if archivo_item in canciones_locales:
+                            await reproducir_indice(canciones_locales.index(archivo_item))
+                    else:
+                        status_text.value = "El archivo local ya no existe."
+                        page.update()
+                elif tp == "radio":
+                    await reproducir_radio(t.replace("📻 ", ""), rec)
+                else:
+                    await reproducir_video_youtube(rec, t)
+
+            lista_historial_ui.controls.append(
+                ft.ListTile(
+                    dense=True,
+                    leading=icono,
+                    title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    subtitle=ft.Text(sub, size=11, color=ft.Colors.GREY_400),
+                    on_click=_reproducir_desde_historial,
+                )
+            )
+
+    def registrar_en_historial(titulo, tipo, recurso):
+        nonlocal historial_reproduccion
+        if not titulo or not recurso:
+            return
+        # Evitar duplicado consecutivo inmediato
+        if historial_reproduccion and historial_reproduccion[0].get("recurso") == recurso:
+            historial_reproduccion[0]["fecha"] = time.strftime("%d/%m %H:%M")
+        else:
+            historial_reproduccion = [
+                h for h in historial_reproduccion if h.get("recurso") != recurso
+            ]
+            historial_reproduccion.insert(0, {
+                "titulo": titulo,
+                "tipo": tipo,
+                "recurso": recurso,
+                "fecha": time.strftime("%d/%m %H:%M"),
+            })
+            historial_reproduccion = historial_reproduccion[:150]
+
+        _guardar_historial_disco()
+        actualizar_lista_historial_ui()
+
+    def limpiar_historial(e=None):
+        nonlocal historial_reproduccion
+        historial_reproduccion = []
+        _guardar_historial_disco()
+        actualizar_lista_historial_ui()
+        page.update()
+
+    vista_historial = ft.Column(
+        expand=True,
+        controls=[
+            ft.Container(
+                padding=ft.Padding.only(left=12, right=12, top=10, bottom=4),
+                content=ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text("Historial reciente", size=14, weight=ft.FontWeight.BOLD),
+                        ft.TextButton(
+                            "Borrar historial",
+                            icon=ft.Icons.DELETE_SWEEP,
+                            on_click=limpiar_historial,
+                        ),
+                    ],
+                ),
+            ),
+            ft.Divider(height=1),
+            lista_historial_ui,
+        ],
+    )
+    
+    lista_sugerencias_ui = ft.ListView(expand=True, spacing=6, padding=10)
+    lbl_estado_sugerencias = ft.Text(
+        "Genera listas basadas en lo que más escuchas",
+        size=12,
+        color=ft.Colors.GREY_400,
+    )
+
+    def _extraer_artistas_favoritos():
+        conteo = {}
+        for item in historial_reproduccion:
+            if item.get("tipo") == "radio":
+                continue
+            titulo = item.get("titulo", "")
+            limpio = re.sub(r"\(.*?\)|\[.*?\]", "", titulo).strip()
+            artista = (
+                limpio.split(" - ", 1)[0].strip()
+                if " - " in limpio
+                else limpio.split(",")[0].strip()
+            )
+            if len(artista) >= 2:
+                clave = artista.lower()
+                if clave not in conteo:
+                    conteo[clave] = {"nombre": artista, "veces": 0}
+                conteo[clave]["veces"] += 1
+        ordenados = sorted(conteo.values(), key=lambda x: x["veces"], reverse=True)
+        return [x["nombre"] for x in ordenados[:5]]
+
+    async def reproducir_mix_sugerido(artistas_lista, nombre_mix):
+        nonlocal videos_yt_actuales, indice_video_yt
+        lbl_estado_sugerencias.value = f"Creando '{nombre_mix}' desde Spotify..."
+        page.update()
+
+        def _obtener_canciones_sueltas_spotify():
+            ctx = ssl._create_unverified_context()
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+            it_host = "itunes.apple" + ".com"
+            cola = []
+            vistos = set()
+
+            limite_por_artista = max(5, 20 // max(1, len(artistas_lista)))
+            for art in artistas_lista:
+                try:
+                    q = urllib.parse.quote(art)
+                    url_cat = f"https://{it_host}/search?term={q}&media=music&entity=song&limit={limite_por_artista}"
+                    req = urllib.request.Request(url_cat, headers={"User-Agent": ua})
+                    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                        datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    for item in (datos.get("results") or []):
+                        track = (item.get("trackName") or "").strip()
+                        artist = (item.get("artistName") or "").strip()
+                        if track and artist:
+                            clave = f"{artist.lower()} - {track.lower()}"
+                            if clave not in vistos:
+                                vistos.add(clave)
+                                titulo_limpio = f"{artist} - {track}"
+                                cola.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+                except Exception:
+                    continue
+
+            random.shuffle(cola)
+            return cola[:25]
+
+        try:
+            cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify)
+        except Exception as ex:
+            lbl_estado_sugerencias.value = f"Error al crear mix: {str(ex)[:55]}"
+            page.update()
+            return
+
+        if not cola_mix:
+            lbl_estado_sugerencias.value = "No se encontraron canciones para este mix."
+            page.update()
+            return
+
+        videos_yt_actuales = cola_mix
+        indice_video_yt = 0
+        lbl_estado_sugerencias.value = f"Reproduciendo: {nombre_mix} ({len(cola_mix)} canciones)"
+        page.update()
+
+        v_url, tit = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, tit, idx_lista=0)
+        
+    async def reproducir_top_spotify(e=None):
+        nonlocal videos_yt_actuales, indice_video_yt
+        lbl_estado_sugerencias.value = "Cargando Top Éxitos de Spotify..."
+        page.update()
+
+        def _obtener_top_spotify_es():
+            ctx = ssl._create_unverified_context()
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+            cola = []
+            vistos = set()
+
+            # 1. Intentar leer la playlist oficial Top 50 España de Spotify (37i9dQZEVXbNFJfN1Vw8d9)
+            try:
+                embed_host = "open." + "spotify" + ".com"
+                url_embed = f"https://{embed_host}/embed/playlist/37i9dQZEVXbNFJfN1Vw8d9"
+                req = urllib.request.Request(url_embed, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                    html = resp.read().decode("utf-8", errors="ignore")
+                m_json = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html)
+                if m_json:
+                    data = json.loads(m_json.group(1))
+                    track_list = (
+                        (((data.get("props") or {}).get("pageProps") or {}).get("state") or {})
+                        .get("data", {})
+                        .get("entity", {})
+                        .get("trackList", [])
+                    )
+                    for tr in track_list:
+                        tit = (tr.get("title") or "").strip()
+                        art = (tr.get("subtitle") or "").strip()
+                        if tit and art:
+                            consulta = f"{art} - {tit}"
+                            if consulta.lower() not in vistos:
+                                vistos.add(consulta.lower())
+                                cola.append((f"ytsearch1:{consulta}", consulta))
+            except Exception:
+                pass
+
+            # 2. Respaldo con el Top Canciones España en tiempo real si Spotify bloquea el embed
+            if not cola:
+                try:
+                    rss_host = "rss.applemarketingtools" + ".com"
+                    url_rss = f"https://{rss_host}/api/v2/es/music/most-played/30/songs.json"
+                    req_rss = urllib.request.Request(url_rss, headers={"User-Agent": ua})
+                    with urllib.request.urlopen(req_rss, timeout=10, context=ctx) as resp_rss:
+                        datos_rss = json.loads(resp_rss.read().decode("utf-8", errors="ignore"))
+                    for item in ((datos_rss.get("feed") or {}).get("results") or []):
+                        tit = (item.get("name") or "").strip()
+                        art = (item.get("artistName") or "").strip()
+                        if tit and art:
+                            consulta = f"{art} - {tit}"
+                            if consulta.lower() not in vistos:
+                                vistos.add(consulta.lower())
+                                cola.append((f"ytsearch1:{consulta}", consulta))
+                except Exception:
+                    pass
+
+            return cola[:35]
+
+        try:
+            cola_top = await asyncio.to_thread(_obtener_top_spotify_es)
+        except Exception as ex:
+            lbl_estado_sugerencias.value = f"Error al cargar Top Spotify: {str(ex)[:50]}"
+            page.update()
+            return
+
+        if not cola_top:
+            lbl_estado_sugerencias.value = "No se pudo obtener el Top de Spotify."
+            page.update()
+            return
+
+        videos_yt_actuales = cola_top
+        indice_video_yt = 0
+        lbl_estado_sugerencias.value = f"Reproduciendo: Top 50 Spotify ({len(cola_top)} éxitos)"
+        page.update()
+
+        v_url, tit = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
+
+
+
+    def generar_sugerencias_historial(e=None):
+        lista_sugerencias_ui.controls.clear()
+
+        # Tarjeta fija: Top lo más escuchado en Spotify
+        lista_sugerencias_ui.controls.append(
+            ft.Card(
+                bgcolor=ft.Colors.GREY_900,
+                content=ft.ListTile(
+                    leading=ft.Container(
+                        width=46,
+                        height=46,
+                        border_radius=8,
+                        bgcolor=ft.Colors.GREEN_700,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Icon(ft.Icons.TRENDING_UP_ROUNDED, color=ft.Colors.WHITE, size=26),
+                    ),
+                    title=ft.Text("Top 50: Lo más escuchado", weight=ft.FontWeight.BOLD, size=14),
+                    subtitle=ft.Text("Éxitos más sonados ahora en Spotify España", size=12, color=ft.Colors.GREEN_300),
+                    trailing=ft.IconButton(
+                        icon=ft.Icons.PLAY_CIRCLE_FILL,
+                        icon_size=30,
+                        icon_color=ft.Colors.GREEN_400,
+                        on_click=lambda _: page.run_task(reproducir_top_spotify),
+                    ),
+                    on_click=lambda _: page.run_task(reproducir_top_spotify),
+                ),
+            )
+        )
+
+        if not historial_reproduccion:
+            lbl_estado_sugerencias.value = "Escucha algunas canciones primero para crear tus mixes."
+            lista_sugerencias_ui.controls.append(
+                ft.Container(
+                    padding=20,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Text(
+                        "Tu historial está vacío. Reproduce música para desbloquear listas.",
+                        bgcolor=ft.Colors.GREY_900,  # <-- CAMBIADO DE color A bgcolor
+                        size=13,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                )
+            )
+            page.update()
+            return
+
+        artistas_top = _extraer_artistas_favoritos()
+        lbl_estado_sugerencias.value = f"Basado en tus {len(historial_reproduccion)} reproducciones"
+
+        pistas_historial = [
+            (h["recurso"], h["titulo"]) if h.get("tipo") == "stream" else (f"ytsearch1:{h['titulo']}", h["titulo"])
+            for h in historial_reproduccion[:20]
+            if h.get("tipo") in ("stream", "local") and h.get("titulo")
+        ]
+
+        if pistas_historial:
+            async def _play_repetidos(_, cola=list(pistas_historial)):
+                nonlocal videos_yt_actuales, indice_video_yt
+                videos_yt_actuales = cola
+                indice_video_yt = 0
+                lbl_estado_sugerencias.value = "Reproduciendo: Mix en bucle"
+                page.update()
+                await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
+
+            lista_sugerencias_ui.controls.append(
+                ft.Card(
+                    bgcolor=ft.Colors.GREY_900,  # <-- CAMBIADO DE color A bgcolor
+                    content=ft.ListTile(
+                        leading=ft.Container(
+                            width=46, height=46, border_radius=8,
+                            bgcolor=ft.Colors.AMBER_800, alignment=ft.Alignment.CENTER,
+                            content=ft.Icon(ft.Icons.REPLAY_ROUNDED, color=ft.Colors.WHITE, size=26),
+                        ),
+                        title=ft.Text("En bucle: Tus recientes", weight=ft.FontWeight.BOLD, size=14),
+                        subtitle=ft.Text(f"{len(pistas_historial)} canciones de tu historial", size=12, color=ft.Colors.GREY_400),
+                        trailing=ft.IconButton(icon=ft.Icons.PLAY_CIRCLE_FILL, icon_size=30, icon_color=ft.Colors.AMBER_300, on_click=_play_repetidos),
+                        on_click=_play_repetidos,
+                    ),
+                )
+            )
+
+        if len(artistas_top) >= 2:
+            top3 = list(artistas_top[:3])
+            titulo_combo = f"Daily Mix: {', '.join(top3)}"
+            lista_sugerencias_ui.controls.append(
+                ft.Card(
+                    bgcolor=ft.Colors.GREY_900,
+                    content=ft.ListTile(
+                        leading=ft.Container(
+                            width=46, height=46, border_radius=8,
+                            bgcolor=ft.Colors.BLUE_800, alignment=ft.Alignment.CENTER,
+                            content=ft.Icon(ft.Icons.WHATSHOT_ROUNDED, color=ft.Colors.AMBER_300, size=26),
+                        ),
+                        title=ft.Text(titulo_combo, weight=ft.FontWeight.BOLD, size=14, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        subtitle=ft.Text("Canciones sueltas de tus artistas favoritos", size=12, color=ft.Colors.GREY_400),
+                        trailing=ft.IconButton(
+                            icon=ft.Icons.PLAY_CIRCLE_FILL,
+                            icon_size=30,
+                            icon_color=ft.Colors.BLUE_300,
+                            on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(reproducir_mix_sugerido, arts, t),
+                        ),
+                        on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(reproducir_mix_sugerido, arts, t),
+                    ),
+                )
+            )
+
+        colores_mix = [ft.Colors.RED_800, ft.Colors.GREEN_800, ft.Colors.PURPLE_800, ft.Colors.TEAL_800, ft.Colors.INDIGO_800]
+        for idx, artista in enumerate(artistas_top):
+            titulo_art = f"Mix de {artista}"
+            lista_sugerencias_ui.controls.append(
+                ft.Card(
+                    bgcolor=ft.Colors.GREY_900,
+                    content=ft.ListTile(
+                        leading=ft.Container(
+                            width=46, height=46, border_radius=8,
+                            bgcolor=colores_mix[idx % len(colores_mix)], alignment=ft.Alignment.CENTER,
+                            content=ft.Icon(ft.Icons.ALBUM_ROUNDED, color=ft.Colors.WHITE, size=24),
+                        ),
+                        title=ft.Text(titulo_art, weight=ft.FontWeight.BOLD, size=13),
+                        subtitle=ft.Text(f"Canciones sueltas de {artista}", size=11, color=ft.Colors.GREY_400),
+                        trailing=ft.IconButton(
+                            icon=ft.Icons.PLAY_CIRCLE_FILL,
+                            icon_size=28,
+                            icon_color=ft.Colors.GREEN_400,
+                            on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(reproducir_mix_sugerido, arts, t),
+                        ),
+                        on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(reproducir_mix_sugerido, arts, t),
+                    ),
+                )
+            )
+
+
+        page.update()
+
+    vista_sugerencias = ft.Column(
+        expand=True,
+        controls=[
+            ft.Container(
+                padding=ft.Padding.only(left=12, right=12, top=10, bottom=4),
+                content=ft.Column(
+                    spacing=4,
+                    controls=[
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Text("Listas sugeridas para ti", size=14, weight=ft.FontWeight.BOLD),
+                                ft.IconButton(icon=ft.Icons.REFRESH, tooltip="Actualizar", on_click=generar_sugerencias_historial),
+                            ],
+                        ),
+                        lbl_estado_sugerencias,
+                    ],
+                ),
+            ),
+            ft.Divider(height=1),
+            lista_sugerencias_ui,
+        ],
+    )
+
+
+
+
+
 
     logo_ar_player = ft.Container(
         padding=ft.Padding.symmetric(horizontal=6, vertical=2),
@@ -3267,8 +3880,9 @@ def main(page: ft.Page):
 
     tabs = ft.Tabs(
         selected_index=0,
-        length=5,
+        length=7,
         expand=True,
+        on_change=lambda e: generar_sugerencias_historial() if e.control.selected_index == 6 else None,
         content=ft.Column(
             expand=True,
             controls=[
@@ -3284,6 +3898,12 @@ def main(page: ft.Page):
                                 ft.Tab(label="Descargar", icon=ft.Icons.CLOUD_DOWNLOAD),
                                 ft.Tab(label="Radio", icon=ft.Icons.RADIO),
                                 ft.Tab(label="Spotify", icon=ft.Icons.ALBUM),
+                                ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
+                                ft.Tab(
+                                    label="Para ti",
+                                    icon=ft.Icon(ft.Icons.WHATSHOT_ROUNDED, color=ft.Colors.AMBER_300),
+                                ),
+
                             ],
                         ),
                         logo_ar_player,
@@ -3297,15 +3917,13 @@ def main(page: ft.Page):
                         vista_descargador,
                         vista_radio,
                         vista_spotify,
+                        vista_historial,
+                        vista_sugerencias,
                     ],
                 ),
             ],
         ),
     )
-
-
-
-
 
 
     lista_lyrics_ui = ft.ListView(expand=True, spacing=6, auto_scroll=False)
@@ -3526,6 +4144,70 @@ def main(page: ft.Page):
     )
     
 
+    fila_titulo_reproductor = ft.Row([
+        ft.Container(content=lbl_cancion_actual, expand=True),
+        lbl_tiempo,
+    ])
+
+    fila_controles_centrales = ft.Row(
+        [
+            ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(anterior_cancion, e)),
+            btn_play_pause,
+            ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(siguiente_cancion, e)),
+            btn_ver_cola,
+        ],
+        alignment=ft.MainAxisAlignment.CENTER,
+        spacing=8,
+    )
+
+    fila_controles_derechos = ft.Row(
+        [btn_repetir, btn_ver_lyrics],
+        spacing=0,
+        tight=True,
+    )
+    
+    reproductor_minimizado = False
+
+    def toggle_minimizar_reproductor(e=None):
+        nonlocal reproductor_minimizado, panel_lyrics_abierto, panel_cola_abierto
+        reproductor_minimizado = not reproductor_minimizado
+
+        # Ocultar o mostrar las filas del reproductor
+        fila_titulo_reproductor.visible = not reproductor_minimizado
+        slider_progreso.visible = not reproductor_minimizado
+        fila_controles_centrales.visible = not reproductor_minimizado
+        fila_controles_derechos.visible = not reproductor_minimizado
+
+        # Si se minimiza, cerrar también lyrics y cola para que no ocupen espacio
+        if reproductor_minimizado:
+            if panel_lyrics_abierto:
+                panel_lyrics_abierto = False
+                panel_lyrics.visible = False
+                btn_ver_lyrics.icon = ft.Icons.LYRICS_OUTLINED
+                btn_ver_lyrics.icon_color = None
+            if panel_cola_abierto:
+                panel_cola_abierto = False
+                panel_cola.visible = False
+                btn_ver_cola.icon_color = None
+
+            btn_minimizar_reproductor.icon = ft.Icons.KEYBOARD_ARROW_UP_ROUNDED
+            btn_minimizar_reproductor.tooltip = "Mostrar reproductor"
+            barra_reproductor.padding = ft.Padding.symmetric(horizontal=10, vertical=2)
+        else:
+            btn_minimizar_reproductor.icon = ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED
+            btn_minimizar_reproductor.tooltip = "Ocultar reproductor"
+            barra_reproductor.padding = ft.Padding.only(left=14, right=14, top=8, bottom=10)
+
+        page.update()
+
+    btn_minimizar_reproductor = ft.IconButton(
+        icon=ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED,
+        icon_size=24,
+        icon_color=ft.Colors.GREY_400,
+        tooltip="Ocultar reproductor",
+        on_click=toggle_minimizar_reproductor,
+    )
+
     barra_reproductor = ft.Container(
         padding=ft.Padding.only(left=14, right=14, top=8, bottom=10),
         bgcolor=ft.Colors.GREY_900,
@@ -3533,25 +4215,23 @@ def main(page: ft.Page):
         content=ft.Column([
             panel_lyrics,
             panel_cola,
-            ft.Row([ft.Container(content=lbl_cancion_actual, expand=True), lbl_tiempo]),
+            fila_titulo_reproductor,
             slider_progreso,
             ft.Row([
-                btn_aleatorio,
-                ft.Row([
-                    ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(anterior_cancion, e)),
-                    btn_play_pause,
-                    ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, icon_size=32, on_click=lambda e: page.run_task(siguiente_cancion, e)),
-                    btn_ver_cola,
-                ], alignment=ft.MainAxisAlignment.CENTER, spacing=8),
-                ft.Row([btn_repetir, btn_ver_lyrics], spacing=0, tight=True),
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
-        ], spacing=0)
+                btn_minimizar_reproductor,
+                fila_controles_centrales,
+                fila_controles_derechos,
+            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        ], spacing=0),
     )
 
 
 
     async def inicializar_app():
         limpiar_temporales_stream()
+        _cargar_historial_disco()         
+        actualizar_lista_historial_ui() 
+        generar_sugerencias_historial()
         try:
             await permisos.request(fph.Permission.MANAGE_EXTERNAL_STORAGE)
             await permisos.request(fph.Permission.AUDIO)
@@ -3575,8 +4255,6 @@ def main(page: ft.Page):
             # pass
         # escanear_canciones()
         nonlocal modo_aleatorio, modo_repetir
-        if await prefs.get("modo_aleatorio"):
-            toggle_aleatorio()
         rep_guardado = await prefs.get("modo_repetir")
         if rep_guardado in ("all", "one", "none") and rep_guardado != modo_repetir:
             while modo_repetir != rep_guardado:
