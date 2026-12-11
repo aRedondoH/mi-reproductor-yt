@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+descargas/
+.stream_cache/
+.caratulas/
+.lyrics/
+.spotify_session.json
+.historial_reproduccion.json
+.venv/
+venv/
