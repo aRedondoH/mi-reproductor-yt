@@ -61,6 +61,8 @@ def main(page: ft.Page):
 
     ultimo_clic_notif = 0.0
     ultimo_guardado_pos = 0.0
+    ultima_notif_progreso = 0.0
+
 
     async def guardar_estado_reproduccion(pos_ms=None):
         if 0 <= indice_actual < len(canciones_locales):
@@ -91,9 +93,10 @@ def main(page: ft.Page):
     notificaciones = ftn.Notifications(on_action=manejar_accion_notificacion)
     page.services.append(notificaciones) if hasattr(page, "services") else page.overlay.append(notificaciones)
 
-    async def _enviar_notificacion_async(titulo, ruta_caratula, reproduciendo):
+    async def _enviar_notificacion_async(titulo, ruta_caratula, reproduciendo, progreso_ms=0, duracion_ms=0, con_delay=True):
         nonlocal ultima_caratula_cache
-        await asyncio.sleep(0.15)
+        if con_delay:
+            await asyncio.sleep(0.15)
 
         texto_boton = "   ❚❚   " if reproduciendo else "   ▶   "
         large_icon = None
@@ -110,12 +113,41 @@ def main(page: ft.Page):
                 except Exception:
                     large_icon = None
 
+        es_directo = (lbl_tiempo.value == "EN DIRECTO") or duracion_ms <= 0
+        max_prog = 0 if es_directo else int(duracion_ms // 1000)
+        val_prog = 0 if es_directo else min(int(progreso_ms // 1000), max_prog)
+        texto_cuerpo = (
+            "En directo" if es_directo
+            else f"{formatear_tiempo(progreso_ms)} / {formatear_tiempo(duracion_ms)}"
+        )
+
+        android_kwargs = dict(
+            ongoing=reproduciendo,
+            silent=True,
+            only_alert_once=True,
+            large_icon=large_icon,
+            category=ftn.AndroidCategory.TRANSPORT,
+            visibility=ftn.AndroidVisibility.PUBLIC,
+        )
+        if max_prog > 0:
+            android_kwargs["progress"] = val_prog
+            android_kwargs["max_progress"] = max_prog
+            android_kwargs["indeterminate"] = False
+
+        try:
+            android_opts = ftn.AndroidOptions(**android_kwargs)
+        except TypeError:
+            # Respaldo si la versión instalada de flet_notifications no soporta progress
+            for k in ("progress", "max_progress", "indeterminate"):
+                android_kwargs.pop(k, None)
+            android_opts = ftn.AndroidOptions(**android_kwargs)
+
         try:
             await asyncio.wait_for(
                 notificaciones.show(
                     id=1001,
                     title=titulo,
-                    body="Reproduciendo" if reproduciendo else "En pausa",
+                    body=texto_cuerpo if reproduciendo else f"En pausa • {texto_cuerpo}",
                     actions=[
                         ftn.NotificationAction(
                             id="prev",
@@ -139,24 +171,14 @@ def main(page: ft.Page):
                             require_authentication=False,
                         ),
                     ],
-                    options=ftn.NotificationOptions(
-                        android=ftn.AndroidOptions(
-                            ongoing=reproduciendo,
-                            silent=True,
-                            only_alert_once=True,
-                            large_icon=large_icon,
-                            category=ftn.AndroidCategory.TRANSPORT,
-                            visibility=ftn.AndroidVisibility.PUBLIC,
-                        )
-                    ),
+                    options=ftn.NotificationOptions(android=android_opts),
                 ),
                 timeout=1.5,
             )
         except Exception:
             pass
 
-
-    async def actualizar_notificacion_bloqueo(titulo_custom=None, caratula_custom=None):
+    async def actualizar_notificacion_bloqueo(titulo_custom=None, caratula_custom=None, progreso_ms=None, duracion_ms=None):
         nonlocal tarea_notif_pendiente, titulo_stream_actual, caratula_stream_actual
         if titulo_custom:
             titulo_stream_actual = titulo_custom
@@ -172,12 +194,22 @@ def main(page: ft.Page):
         else:
             return
 
+        p_ms = int(progreso_ms if progreso_ms is not None else (slider_progreso.value or 0))
+        d_ms = int(duracion_ms if duracion_ms is not None else (slider_progreso.max if slider_progreso.max > 100 else 0))
+
         if tarea_notif_pendiente and not tarea_notif_pendiente.done():
             tarea_notif_pendiente.cancel()
 
         tarea_notif_pendiente = page.run_task(
-            _enviar_notificacion_async, titulo, ruta_caratula, esta_reproduciendo
+            _enviar_notificacion_async,
+            titulo,
+            ruta_caratula,
+            esta_reproduciendo,
+            p_ms,
+            d_ms,
+            progreso_ms is None,
         )
+
 
     
     page.services.append(permisos) if hasattr(page, "services") else page.overlay.append(permisos)
@@ -186,17 +218,19 @@ def main(page: ft.Page):
     ruta_actual = os.path.join(raiz_storage, "Download") if os.path.exists("/storage/emulated/0") else os.path.join(raiz_storage, "descargas")
     os.makedirs(ruta_actual, exist_ok=True)
 
-    lbl_ruta_actual = ft.Text(ruta_actual, size=12, color=ft.Colors.GREY_400, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+    def formatear_ruta_corta(ruta):
+        partes = [p for p in os.path.normpath(ruta).split(os.sep) if p]
+        return os.sep.join(partes[-2:]) if len(partes) >= 2 else ruta
+
+    lbl_ruta_actual = ft.Text(formatear_ruta_corta(ruta_actual), size=12, color=ft.Colors.GREY_400, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
 
 
     def establecer_carpeta(nueva_ruta):
         nonlocal ruta_actual
         if os.path.isdir(nueva_ruta):
             ruta_actual = nueva_ruta
-            lbl_ruta_actual.value = ruta_actual
+            lbl_ruta_actual.value = formatear_ruta_corta(ruta_actual)
             page.run_task(prefs.set, "ultima_carpeta", nueva_ruta)
-
-
             escanear_canciones()
             status_text.value = f"Carpeta: {os.path.basename(ruta_actual)}"
         else:
@@ -241,7 +275,10 @@ def main(page: ft.Page):
 
     async def on_position_changed(e: fta.AudioPositionChangeEvent):
         nonlocal ultimo_guardado_pos
+        if lbl_tiempo.value == "EN DIRECTO":
+            return
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
+        pos_ms = max(0, pos_ms)  # <--- CAMBIO: Evita valores negativos
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
@@ -249,8 +286,13 @@ def main(page: ft.Page):
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
                 ultimo_guardado_pos = ahora
                 page.run_task(guardar_estado_reproduccion, pos_ms)
+            nonlocal ultima_notif_progreso
+            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 2.0:
+                ultima_notif_progreso = ahora
+                page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
             if not app_en_segundo_plano:
                 page.update()
+
 
     
     async def on_duration_changed(e: fta.AudioDurationChangeEvent):
@@ -1255,7 +1297,10 @@ def main(page: ft.Page):
 
     async def on_video_position_change(e):
         nonlocal ultimo_guardado_pos
+        if lbl_tiempo.value == "EN DIRECTO":
+            return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
+        pos_ms = max(0, pos_ms)  # <--- CAMBIO: Evita que pos_ms sea negativo (-187)
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
@@ -1265,8 +1310,14 @@ def main(page: ft.Page):
                 page.run_task(guardar_estado_reproduccion, pos_ms)
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
+            nonlocal ultima_notif_progreso
+            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 2.0:
+                ultima_notif_progreso = ahora
+                page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
+
             if not app_en_segundo_plano:
                 page.update()
+
 
 
     async def on_video_duration_change(e):
@@ -3533,44 +3584,45 @@ def main(page: ft.Page):
                 conteo[clave]["veces"] += 1
         ordenados = sorted(conteo.values(), key=lambda x: x["veces"], reverse=True)
         return [x["nombre"] for x in ordenados[:5]]
+        
+    def _obtener_canciones_sueltas_spotify(artistas_lista):
+        ctx = ssl._create_unverified_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        it_host = "itunes.apple" + ".com"
+        cola = []
+        vistos = set()
+
+        limite_por_artista = max(5, 20 // max(1, len(artistas_lista)))
+        for art in artistas_lista:
+            try:
+                q = urllib.parse.quote(art)
+                url_cat = f"https://{it_host}/search?term={q}&media=music&entity=song&limit={limite_por_artista}"
+                req = urllib.request.Request(url_cat, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                    datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                for item in (datos.get("results") or []):
+                    track = (item.get("trackName") or "").strip()
+                    artist = (item.get("artistName") or "").strip()
+                    if track and artist:
+                        clave = f"{artist.lower()} - {track.lower()}"
+                        if clave not in vistos:
+                            vistos.add(clave)
+                            titulo_limpio = f"{artist} - {track}"
+                            cola.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+            except Exception:
+                continue
+
+        random.shuffle(cola)
+        return cola[:25]
+
 
     async def reproducir_mix_sugerido(artistas_lista, nombre_mix):
         nonlocal videos_yt_actuales, indice_video_yt
         lbl_estado_sugerencias.value = f"Creando '{nombre_mix}' desde Spotify..."
         page.update()
 
-        def _obtener_canciones_sueltas_spotify():
-            ctx = ssl._create_unverified_context()
-            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
-            it_host = "itunes.apple" + ".com"
-            cola = []
-            vistos = set()
-
-            limite_por_artista = max(5, 20 // max(1, len(artistas_lista)))
-            for art in artistas_lista:
-                try:
-                    q = urllib.parse.quote(art)
-                    url_cat = f"https://{it_host}/search?term={q}&media=music&entity=song&limit={limite_por_artista}"
-                    req = urllib.request.Request(url_cat, headers={"User-Agent": ua})
-                    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                        datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                    for item in (datos.get("results") or []):
-                        track = (item.get("trackName") or "").strip()
-                        artist = (item.get("artistName") or "").strip()
-                        if track and artist:
-                            clave = f"{artist.lower()} - {track.lower()}"
-                            if clave not in vistos:
-                                vistos.add(clave)
-                                titulo_limpio = f"{artist} - {track}"
-                                cola.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
-                except Exception:
-                    continue
-
-            random.shuffle(cola)
-            return cola[:25]
-
         try:
-            cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify)
+            cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
         except Exception as ex:
             lbl_estado_sugerencias.value = f"Error al crear mix: {str(ex)[:55]}"
             page.update()
@@ -3589,64 +3641,66 @@ def main(page: ft.Page):
         v_url, tit = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
         
+    def _obtener_top_spotify_es():
+        ctx = ssl._create_unverified_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        cola = []
+        vistos = set()
+
+        # 1. Intentar leer la playlist oficial Top 50 España de Spotify (37i9dQZEVXbNFJfN1Vw8d9)
+        try:
+            embed_host = "open." + "spotify" + ".com"
+            url_embed = f"https://{embed_host}/embed/playlist/37i9dQZEVXbNFJfN1Vw8d9"
+            req = urllib.request.Request(url_embed, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            m_json = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html)
+            if m_json:
+                data = json.loads(m_json.group(1))
+                track_list = (
+                    (((data.get("props") or {}).get("pageProps") or {}).get("state") or {})
+                    .get("data", {})
+                    .get("entity", {})
+                    .get("trackList", [])
+                )
+                for tr in track_list:
+                    tit = (tr.get("title") or "").strip()
+                    art = (tr.get("subtitle") or "").strip()
+                    if tit and art:
+                        consulta = f"{art} - {tit}"
+                        if consulta.lower() not in vistos:
+                            vistos.add(consulta.lower())
+                            cola.append((f"ytsearch1:{consulta}", consulta))
+        except Exception:
+            pass
+
+        # 2. Respaldo con el Top Canciones España en tiempo real si Spotify bloquea el embed
+        if not cola:
+            try:
+                rss_host = "rss.applemarketingtools" + ".com"
+                url_rss = f"https://{rss_host}/api/v2/es/music/most-played/30/songs.json"
+                req_rss = urllib.request.Request(url_rss, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req_rss, timeout=10, context=ctx) as resp_rss:
+                    datos_rss = json.loads(resp_rss.read().decode("utf-8", errors="ignore"))
+                for item in ((datos_rss.get("feed") or {}).get("results") or []):
+                    tit = (item.get("name") or "").strip()
+                    art = (item.get("artistName") or "").strip()
+                    if tit and art:
+                        consulta = f"{art} - {tit}"
+                        if consulta.lower() not in vistos:
+                            vistos.add(consulta.lower())
+                            cola.append((f"ytsearch1:{consulta}", consulta))
+            except Exception:
+                pass
+
+        return cola[:35]
+        
     async def reproducir_top_spotify(e=None):
         nonlocal videos_yt_actuales, indice_video_yt
         lbl_estado_sugerencias.value = "Cargando Top Éxitos de Spotify..."
         page.update()
 
-        def _obtener_top_spotify_es():
-            ctx = ssl._create_unverified_context()
-            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
-            cola = []
-            vistos = set()
-
-            # 1. Intentar leer la playlist oficial Top 50 España de Spotify (37i9dQZEVXbNFJfN1Vw8d9)
-            try:
-                embed_host = "open." + "spotify" + ".com"
-                url_embed = f"https://{embed_host}/embed/playlist/37i9dQZEVXbNFJfN1Vw8d9"
-                req = urllib.request.Request(url_embed, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                    html = resp.read().decode("utf-8", errors="ignore")
-                m_json = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html)
-                if m_json:
-                    data = json.loads(m_json.group(1))
-                    track_list = (
-                        (((data.get("props") or {}).get("pageProps") or {}).get("state") or {})
-                        .get("data", {})
-                        .get("entity", {})
-                        .get("trackList", [])
-                    )
-                    for tr in track_list:
-                        tit = (tr.get("title") or "").strip()
-                        art = (tr.get("subtitle") or "").strip()
-                        if tit and art:
-                            consulta = f"{art} - {tit}"
-                            if consulta.lower() not in vistos:
-                                vistos.add(consulta.lower())
-                                cola.append((f"ytsearch1:{consulta}", consulta))
-            except Exception:
-                pass
-
-            # 2. Respaldo con el Top Canciones España en tiempo real si Spotify bloquea el embed
-            if not cola:
-                try:
-                    rss_host = "rss.applemarketingtools" + ".com"
-                    url_rss = f"https://{rss_host}/api/v2/es/music/most-played/30/songs.json"
-                    req_rss = urllib.request.Request(url_rss, headers={"User-Agent": ua})
-                    with urllib.request.urlopen(req_rss, timeout=10, context=ctx) as resp_rss:
-                        datos_rss = json.loads(resp_rss.read().decode("utf-8", errors="ignore"))
-                    for item in ((datos_rss.get("feed") or {}).get("results") or []):
-                        tit = (item.get("name") or "").strip()
-                        art = (item.get("artistName") or "").strip()
-                        if tit and art:
-                            consulta = f"{art} - {tit}"
-                            if consulta.lower() not in vistos:
-                                vistos.add(consulta.lower())
-                                cola.append((f"ytsearch1:{consulta}", consulta))
-                except Exception:
-                    pass
-
-            return cola[:35]
+        
 
         try:
             cola_top = await asyncio.to_thread(_obtener_top_spotify_es)
@@ -3669,6 +3723,112 @@ def main(page: ft.Page):
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
 
 
+    def descargar_cola_canciones(cola_canciones, nombre_lista="Lista sugerida"):
+        if not cola_canciones:
+            return
+        tabs.selected_index = 2
+        page.update()
+
+        def _tarea_descarga_cola():
+            nonlocal descarga_en_curso
+            if descarga_en_curso:
+                log("⚠ Ya hay una descarga en curso. Espera a que termine.")
+                return
+            descarga_en_curso = True
+            try:
+                os.makedirs(ruta_actual, exist_ok=True)
+                total = len(cola_canciones)
+                completadas = exitosas = fallidas = 0
+                max_hilos = os.cpu_count() or 4
+
+                ui_sync(lambda: (
+                    setattr(btn_descargar, "disabled", True),
+                    setattr(log_column, "controls", []),
+                    setattr(progress_bar, "visible", True),
+                    setattr(progress_bar, "value", 0),
+                    setattr(status_text, "value", f"{nombre_lista}: 0/{total} ({max_hilos} hilos)..."),
+                ))
+
+                def _bajar_item(item):
+                    nonlocal completadas, exitosas, fallidas
+                    yt_query, titulo_pista = item
+                    carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
+                    os.makedirs(carpeta_caratulas, exist_ok=True)
+                    ydl_opts = {
+                        "format": "bestaudio[ext=m4a]/bestaudio/best",
+                        "noplaylist": True,
+                        "outtmpl": {
+                            "default": f"{ruta_actual}/%(title)s.m4a",
+                            "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
+                        },
+                        "writethumbnail": True,
+                        "quiet": True,
+                        "no_warnings": True,
+                        "nocheckcertificate": True,
+                        "retries": 3,
+                    }
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(yt_query, download=True)
+                            entry = (info.get("entries") or [info])[0] if info else None
+                            if not entry:
+                                raise RuntimeError("No encontrada")
+                            ruta_archivo = ydl.prepare_filename(entry)
+                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                            incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
+                            with ui_lock:
+                                exitosas += 1
+                            log(f"✔ {titulo_pista}")
+                    except Exception as err:
+                        with ui_lock:
+                            fallidas += 1
+                        log(f"✖ {titulo_pista}: {str(err)[:50]}")
+                    finally:
+                        with ui_lock:
+                            completadas += 1
+                            c_s, e_s, f_s = completadas, exitosas, fallidas
+                        ui_sync(lambda: (
+                            setattr(progress_bar, "value", c_s / total),
+                            setattr(status_text, "value", f"{nombre_lista}: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
+                        ))
+
+                with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                    for f in [executor.submit(_bajar_item, it) for it in cola_canciones]:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+
+                ui_sync(lambda: (
+                    escanear_canciones(),
+                    setattr(status_text, "value", f"¡Finalizado! ✔ {exitosas} | ✖ {fallidas}"),
+                    setattr(btn_descargar, "disabled", False),
+                ))
+            finally:
+                descarga_en_curso = False
+
+        threading.Thread(target=_tarea_descarga_cola, daemon=True).start()
+        
+    async def descargar_top_spotify(e=None):
+        lbl_estado_sugerencias.value = "Preparando descarga de Top 50 Spotify..."
+        page.update()
+        cola = await asyncio.to_thread(_obtener_top_spotify_es)
+        if cola:
+            descargar_cola_canciones(cola, "Top 50 Spotify")
+        else:
+            lbl_estado_sugerencias.value = "No se pudo obtener el Top de Spotify."
+            page.update()
+
+    async def descargar_mix_sugerido(artistas_lista, nombre_mix):
+        lbl_estado_sugerencias.value = f"Preparando descarga de '{nombre_mix}'..."
+        page.update()
+        cola = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
+        if cola:
+            descargar_cola_canciones(cola, nombre_mix)
+        else:
+            lbl_estado_sugerencias.value = "No se encontraron canciones para descargar."
+            page.update()
+
 
 
     def generar_sugerencias_historial(e=None):
@@ -3689,11 +3849,22 @@ def main(page: ft.Page):
                     ),
                     title=ft.Text("Top 50: Lo más escuchado", weight=ft.FontWeight.BOLD, size=14),
                     subtitle=ft.Text("Éxitos más sonados ahora en Spotify España", size=12, color=ft.Colors.GREEN_300),
-                    trailing=ft.IconButton(
-                        icon=ft.Icons.PLAY_CIRCLE_FILL,
-                        icon_size=30,
-                        icon_color=ft.Colors.GREEN_400,
-                        on_click=lambda _: page.run_task(reproducir_top_spotify),
+                    trailing=ft.Row(
+                        tight=True,
+                        spacing=0,
+                        controls=[
+                            ft.IconButton(
+                                icon=ft.Icons.DOWNLOAD,
+                                tooltip="Descargar Top 50",
+                                on_click=lambda _: page.run_task(descargar_top_spotify),
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.PLAY_CIRCLE_FILL,
+                                icon_size=30,
+                                icon_color=ft.Colors.GREEN_400,
+                                on_click=lambda _: page.run_task(reproducir_top_spotify),
+                            ),
+                        ],
                     ),
                     on_click=lambda _: page.run_task(reproducir_top_spotify),
                 ),
@@ -3708,7 +3879,7 @@ def main(page: ft.Page):
                     alignment=ft.Alignment.CENTER,
                     content=ft.Text(
                         "Tu historial está vacío. Reproduce música para desbloquear listas.",
-                        bgcolor=ft.Colors.GREY_900,  # <-- CAMBIADO DE color A bgcolor
+                        color=ft.Colors.GREY_400,
                         size=13,
                         text_align=ft.TextAlign.CENTER,
                     ),
@@ -3746,7 +3917,23 @@ def main(page: ft.Page):
                         ),
                         title=ft.Text("En bucle: Tus recientes", weight=ft.FontWeight.BOLD, size=14),
                         subtitle=ft.Text(f"{len(pistas_historial)} canciones de tu historial", size=12, color=ft.Colors.GREY_400),
-                        trailing=ft.IconButton(icon=ft.Icons.PLAY_CIRCLE_FILL, icon_size=30, icon_color=ft.Colors.AMBER_300, on_click=_play_repetidos),
+                        trailing=ft.Row(
+                            tight=True,
+                            spacing=0,
+                            controls=[
+                                ft.IconButton(
+                                    icon=ft.Icons.DOWNLOAD,
+                                    tooltip="Descargar recientes",
+                                    on_click=lambda _, cola=list(pistas_historial): descargar_cola_canciones(cola, "Tus recientes"),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.PLAY_CIRCLE_FILL,
+                                    icon_size=30,
+                                    icon_color=ft.Colors.AMBER_300,
+                                    on_click=_play_repetidos,
+                                ),
+                            ],
+                        ),
                         on_click=_play_repetidos,
                     ),
                 )
@@ -3766,12 +3953,24 @@ def main(page: ft.Page):
                         ),
                         title=ft.Text(titulo_combo, weight=ft.FontWeight.BOLD, size=14, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                         subtitle=ft.Text("Canciones sueltas de tus artistas favoritos", size=12, color=ft.Colors.GREY_400),
-                        trailing=ft.IconButton(
-                            icon=ft.Icons.PLAY_CIRCLE_FILL,
-                            icon_size=30,
-                            icon_color=ft.Colors.BLUE_300,
-                            on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(reproducir_mix_sugerido, arts, t),
+                        trailing=ft.Row(
+                            tight=True,
+                            spacing=0,
+                            controls=[
+                                ft.IconButton(
+                                    icon=ft.Icons.DOWNLOAD,
+                                    tooltip="Descargar Daily Mix",
+                                    on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(descargar_mix_sugerido, arts, t),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.PLAY_CIRCLE_FILL,
+                                    icon_size=30,
+                                    icon_color=ft.Colors.BLUE_300,
+                                    on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(reproducir_mix_sugerido, arts, t),
+                                ),
+                            ],
                         ),
+
                         on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(reproducir_mix_sugerido, arts, t),
                     ),
                 )
@@ -3791,11 +3990,22 @@ def main(page: ft.Page):
                         ),
                         title=ft.Text(titulo_art, weight=ft.FontWeight.BOLD, size=13),
                         subtitle=ft.Text(f"Canciones sueltas de {artista}", size=11, color=ft.Colors.GREY_400),
-                        trailing=ft.IconButton(
-                            icon=ft.Icons.PLAY_CIRCLE_FILL,
-                            icon_size=28,
-                            icon_color=ft.Colors.GREEN_400,
-                            on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(reproducir_mix_sugerido, arts, t),
+                        trailing=ft.Row(
+                            tight=True,
+                            spacing=0,
+                            controls=[
+                                ft.IconButton(
+                                    icon=ft.Icons.DOWNLOAD,
+                                    tooltip=f"Descargar {titulo_art}",
+                                    on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(descargar_mix_sugerido, arts, t),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.PLAY_CIRCLE_FILL,
+                                    icon_size=28,
+                                    icon_color=ft.Colors.GREEN_400,
+                                    on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(reproducir_mix_sugerido, arts, t),
+                                ),
+                            ],
                         ),
                         on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(reproducir_mix_sugerido, arts, t),
                     ),
