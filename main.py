@@ -229,6 +229,7 @@ def main(page: ft.Page):
             ruta_actual = nueva_ruta
             lbl_ruta_actual.value = formatear_ruta_corta(ruta_actual)
             page.run_task(prefs.set, "ultima_carpeta", nueva_ruta)
+            cola_autodj.clear()
             escanear_canciones()
             status_text.value = f"Carpeta: {os.path.basename(ruta_actual)}"
         else:
@@ -4129,6 +4130,1019 @@ def main(page: ft.Page):
     )
 
 
+    # ================= MODO AUTODJ (ESTILO MIXXX) =================
+    autodj_activo = False
+    autodj_sync_bpm = True
+    autodj_crossfade_seg = 15
+    autodj_en_transicion = False
+    plato_activo = "A"
+    plato_precargado_manual = None
+
+    cola_autodj = []
+    indice_autodj = -1
+    cache_bpm_dj = {}
+
+    deck_a_info = {"ruta": None, "titulo": "Plato A vacío", "bpm": 120.0, "pos_ms": 0, "dur_ms": 0, "sonando": False}
+    deck_b_info = {"ruta": None, "titulo": "Plato B vacío", "bpm": 120.0, "pos_ms": 0, "dur_ms": 0, "sonando": False}
+    
+    
+    ruta_bpm_cache = os.path.join(raiz_assets, ".bpm_cache.json")
+
+    def _cargar_bpm_disco():
+        if os.path.isfile(ruta_bpm_cache):
+            try:
+                with open(ruta_bpm_cache, "r", encoding="utf-8") as f:
+                    datos = json.load(f)
+                    if isinstance(datos, dict):
+                        for k, v in datos.items():
+                            if isinstance(v, list) and len(v) == 2:
+                                cache_bpm_dj[k] = (float(v[0]), int(v[1]))
+            except Exception:
+                pass
+
+    def _guardar_bpm_disco():
+        try:
+            serializable = {k: [v[0], v[1]] for k, v in cache_bpm_dj.items()}
+            with open(ruta_bpm_cache, "w", encoding="utf-8") as f:
+                json.dump(serializable, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+
+    def _analizar_beatgrid_pista(ruta_archivo):
+        if ruta_archivo in cache_bpm_dj and len(cache_bpm_dj[ruta_archivo]) == 3:
+            return cache_bpm_dj[ruta_archivo]
+
+        bpm_calc = 122.0
+        offset_ms = 0
+        waveform = []
+
+        try:
+            import subprocess, struct
+            # Analizar hasta 120s a 8000Hz mono PCM para tener onda completa y zona central con ritmo
+            cmd = [
+                "ffmpeg", "-v", "quiet", "-i", ruta_archivo,
+                "-t", "120", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=7)
+            raw = res.stdout
+
+            if raw and len(raw) > 24000:
+                sr = 8000
+                muestras = struct.unpack(f"<{len(raw)//2}h", raw)
+
+                # 1. Generar 64 barras de forma de onda normalizadas
+                num_barras = 64
+                bloque_wf = max(1, len(muestras) // num_barras)
+                picos_wf = [
+                    max((abs(x) for x in muestras[i:i + bloque_wf]), default=0)
+                    for i in range(0, num_barras * bloque_wf, bloque_wf)
+                ]
+                max_wf = max(picos_wf) or 1
+                waveform = [round(max(0.15, v / max_wf), 2) for v in picos_wf[:num_barras]]
+
+                # 2. Analizar desde el segundo 15 al 55 aplicando filtro paso-bajo (solo graves/bombo)
+                inicio_muestra = min(sr * 15, len(muestras) // 4)
+                fin_muestra = min(sr * 55, len(muestras))
+                tramo = muestras[inicio_muestra:fin_muestra]
+
+                # Filtro paso-bajo IIR simple (~150 Hz a 8000 Hz) para aislar el bombo
+                graves = []
+                y_prev = 0.0
+                alpha = 0.11
+                for x in tramo:
+                    y_prev = y_prev + alpha * (x - y_prev)
+                    graves.append(abs(y_prev))
+
+                # Ventanas de 5 ms (40 muestras) sobre los graves
+                win = sr // 200
+                energias = [
+                    sum(graves[i:i + win]) / win
+                    for i in range(0, len(graves) - win, win)
+                ]
+                flujo = [max(0.0, energias[i] - energias[i - 1]) for i in range(1, len(energias))]
+                umbral = (sum(flujo) / max(1, len(flujo))) * 2.3
+
+                picos = [
+                    i for i in range(1, len(flujo) - 1)
+                    if flujo[i] > umbral and flujo[i] > flujo[i - 1] and flujo[i] >= flujo[i + 1]
+                ]
+
+                if len(picos) >= 8:
+                    conteo_intervalos = {}
+                    for i in range(len(picos)):
+                        for j in range(i + 1, min(i + 8, len(picos))):
+                            diff = picos[j] - picos[i]
+                            if 70 <= diff <= 150:
+                                bin_d = round(diff)
+                                conteo_intervalos[bin_d] = conteo_intervalos.get(bin_d, 0) + 1
+
+                    if conteo_intervalos:
+                        mejor_diff = max(conteo_intervalos, key=conteo_intervalos.get)
+                        bpm_calc = round(12000.0 / mejor_diff, 1)
+
+                        while bpm_calc < 90.0:
+                            bpm_calc *= 2.0
+                        while bpm_calc > 160.0:
+                            bpm_calc /= 2.0
+                        bpm_calc = round(bpm_calc, 1)
+
+                        # Buscar el golpe de bombo más potente y proyectar su fase al inicio
+                        pico_maestro = max(picos, key=lambda idx_p: flujo[idx_p])
+                        tiempo_pico_ms = (inicio_muestra / sr * 1000.0) + (pico_maestro * 5.0)
+                        beat_ms = 60000.0 / bpm_calc
+                        offset_ms = int(round(tiempo_pico_ms % beat_ms))
+
+        except Exception:
+            pass
+
+        # Respaldo puro en Python (si no hay ffmpeg en el dispositivo)
+        if not waveform:
+            try:
+                tam = os.path.getsize(ruta_archivo)
+                with open(ruta_archivo, "rb") as f:
+                    datos = f.read(min(tam, 450000))
+                if datos:
+                    num_barras = 64
+                    paso = max(1, len(datos) // num_barras)
+                    vals = []
+                    for i in range(0, num_barras * paso, paso):
+                        trozo = datos[i:i + paso:8]
+                        if trozo:
+                            media = sum(abs(b - 128) for b in trozo) / len(trozo)
+                            vals.append(media)
+                    max_v = max(vals) or 1
+                    waveform = [round(max(0.18, v / max_v), 2) for v in vals[:num_barras]]
+                    h = int(hashlib.md5(datos[:16384]).hexdigest()[:8], 16)
+                    bpm_calc = round(118.0 + (h % 140) / 10.0, 1)
+            except Exception:
+                waveform = [0.35] * 64
+
+        while bpm_calc < 90.0:
+            bpm_calc *= 2.0
+        while bpm_calc > 160.0:
+            bpm_calc /= 2.0
+
+        resultado = (round(bpm_calc, 1), int(offset_ms), waveform)
+        cache_bpm_dj[ruta_archivo] = resultado
+        return resultado
+
+
+
+
+    lbl_deck_a_titulo = ft.Text("Plato A: Vacío", size=12, weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+    lbl_deck_a_meta = ft.Text("BPM: -- • Pitch: 0.0% • 00:00", size=11, color=ft.Colors.CYAN_300)
+    # prog_deck_a = ft.ProgressBar(value=0, color=ft.Colors.CYAN_400, bgcolor=ft.Colors.GREY_800)
+
+    lbl_deck_b_titulo = ft.Text("Plato B: Vacío", size=12, weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+    lbl_deck_b_meta = ft.Text("BPM: -- • Pitch: 0.0% • 00:00", size=11, color=ft.Colors.AMBER_300)
+    # prog_deck_b = ft.ProgressBar(value=0, color=ft.Colors.AMBER_400, bgcolor=ft.Colors.GREY_800)
+
+    lbl_estado_autodj = ft.Text("AutoDJ detenido. Carga tu carpeta para empezar.", size=12, color=ft.Colors.GREY_400)
+    lbl_crossfade_sec = ft.Text(f"Intercalado: {autodj_crossfade_seg}s", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREEN_300)
+    lista_cola_dj_ui = ft.ListView(expand=True, spacing=2)
+    
+    onda_deck_a_row = ft.Row(spacing=1, alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.END, height=34)
+    onda_deck_b_row = ft.Row(spacing=1, alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.END, height=34)
+
+    def _pintar_onda_plato(plato, progreso_0_a_1=0.0):
+        info = deck_a_info if plato == "A" else deck_b_info
+        fila = onda_deck_a_row if plato == "A" else onda_deck_b_row
+        color_activa = ft.Colors.CYAN_300 if plato == "A" else ft.Colors.AMBER_300
+        color_inactiva = ft.Colors.CYAN_900 if plato == "A" else ft.Colors.AMBER_900
+
+        wf = info.get("waveform") or [0.3] * 64
+        total_b = len(wf)
+        idx_cursor = int(progreso_0_a_1 * total_b)
+
+        barras = []
+        for idx, amp in enumerate(wf):
+            es_cursor = (idx == idx_cursor)
+            ya_paso = (idx < idx_cursor)
+            barras.append(
+                ft.Container(
+                    expand=True,
+                    height=max(4, int(amp * 32)),
+                    border_radius=1,
+                    bgcolor=ft.Colors.WHITE if es_cursor else (color_activa if ya_paso else color_inactiva),
+                )
+            )
+        fila.controls = barras
+
+    _pintar_onda_plato("A", 0.0)
+    _pintar_onda_plato("B", 0.0)
+
+    async def _nudge_fase_plato(plato, delta_ms):
+        info = deck_a_info if plato == "A" else deck_b_info
+        deck = deck_a if plato == "A" else deck_b
+        if not info["ruta"] or info["dur_ms"] <= 0:
+            return
+        nueva_pos = max(0, min(info["dur_ms"], info["pos_ms"] + delta_ms))
+        await deck.seek(ft.Duration(milliseconds=nueva_pos))
+
+    
+    arrastrando_deck_a = False
+    arrastrando_deck_b = False
+
+    async def _seek_deck_a(e):
+        nonlocal arrastrando_deck_a
+        arrastrando_deck_a = False
+        dur = deck_a_info["dur_ms"]
+        if dur > 0:
+            ms_dest = int(float(e.control.value) * dur)
+            await deck_a.seek(ft.Duration(milliseconds=ms_dest))
+
+    async def _seek_deck_b(e):
+        nonlocal arrastrando_deck_b
+        arrastrando_deck_b = False
+        dur = deck_b_info["dur_ms"]
+        if dur > 0:
+            ms_dest = int(float(e.control.value) * dur)
+            await deck_b.seek(ft.Duration(milliseconds=ms_dest))
+
+    def _start_seek_a(e):
+        nonlocal arrastrando_deck_a
+        arrastrando_deck_a = True
+
+    def _start_seek_b(e):
+        nonlocal arrastrando_deck_b
+        arrastrando_deck_b = True
+
+    prog_deck_a = ft.Slider(
+        min=0.0,
+        max=1.0,
+        value=0.0,
+        active_color=ft.Colors.CYAN_400,
+        inactive_color=ft.Colors.GREY_800,
+        on_change_start=_start_seek_a,
+        on_change_end=lambda e: page.run_task(_seek_deck_a, e),
+    )
+
+    prog_deck_b = ft.Slider(
+        min=0.0,
+        max=1.0,
+        value=0.0,
+        active_color=ft.Colors.AMBER_400,
+        inactive_color=ft.Colors.GREY_800,
+        on_change_start=_start_seek_b,
+        on_change_end=lambda e: page.run_task(_seek_deck_b, e),
+    )
+
+
+    slider_crossfader = ft.Slider(
+        min=0.0,
+        max=1.0,
+        value=0.0,
+        active_color=ft.Colors.GREEN_400,
+        inactive_color=ft.Colors.GREY_700,
+        expand=True,
+    )
+
+    def _aplicar_volumen_crossfader(pos_cf):
+        vol_a = round(max(0.0, min(1.0, (1.0 - pos_cf) ** 0.7)), 3)
+        vol_b = round(max(0.0, min(1.0, pos_cf ** 0.7)), 3)
+        try:
+            deck_a.volume = vol_a
+            deck_b.volume = vol_b
+            deck_a.update()
+            deck_b.update()
+        except Exception:
+            pass
+
+    slider_crossfader.on_change = lambda e: _aplicar_volumen_crossfader(float(e.control.value))
+
+    async def _on_pos_deck_a(e: fta.AudioPositionChangeEvent):
+        pos = max(0, e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0))
+        deck_a_info["pos_ms"] = pos
+        deck_a_info["pos_ts"] = time.monotonic()
+        dur = deck_a_info["dur_ms"]
+        if dur > 0:
+            # prog_deck_a.value = min(1.0, pos / dur)
+            if not arrastrando_deck_a: prog_deck_a.value = min(1.0, pos / dur)
+            _pintar_onda_plato("A", min(1.0, pos / dur))
+            restante_s = max(0, (dur - pos) // 1000)
+            lbl_deck_a_meta.value = f"BPM: {deck_a_info['bpm']} • Restante: -{restante_s}s"
+            if autodj_activo and plato_activo == "A" and not autodj_en_transicion:
+                if restante_s <= autodj_crossfade_seg and dur > (autodj_crossfade_seg * 1000 + 3000):
+                    page.run_task(_ejecutar_transicion_autodj, "A", "B")
+        if not app_en_segundo_plano and tabs.selected_index == 7:
+            page.update()
+
+  
+
+    async def _on_pos_deck_b(e: fta.AudioPositionChangeEvent):
+        pos = max(0, e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0))
+        deck_b_info["pos_ms"] = pos
+        deck_b_info["pos_ts"] = time.monotonic()
+        dur = deck_b_info["dur_ms"]
+        if dur > 0:
+            # prog_deck_b.value = min(1.0, pos / dur)
+            if not arrastrando_deck_b: prog_deck_b.value = min(1.0, pos / dur)
+            _pintar_onda_plato("B", min(1.0, pos / dur))
+            restante_s = max(0, (dur - pos) // 1000)
+            lbl_deck_b_meta.value = f"BPM: {deck_b_info['bpm']} • Restante: -{restante_s}s"
+            if autodj_activo and plato_activo == "B" and not autodj_en_transicion:
+                if restante_s <= autodj_crossfade_seg and dur > (autodj_crossfade_seg * 1000 + 3000):
+                    page.run_task(_ejecutar_transicion_autodj, "B", "A")
+        if not app_en_segundo_plano and tabs.selected_index == 7:
+            page.update()
+            
+    async def _on_dur_deck_a(e: fta.AudioDurationChangeEvent):
+        dur = e.duration.in_milliseconds if hasattr(e.duration, "in_milliseconds") else int(e.duration or 0)
+        if dur > 0:
+            deck_a_info["dur_ms"] = dur
+
+    async def _on_dur_deck_b(e: fta.AudioDurationChangeEvent):
+        dur = e.duration.in_milliseconds if hasattr(e.duration, "in_milliseconds") else int(e.duration or 0)
+        if dur > 0:
+            deck_b_info["dur_ms"] = dur
+
+
+ 
+
+    deck_a = fta.Audio(
+        autoplay=False,
+        release_mode=fta.ReleaseMode.STOP,
+        on_position_change=_on_pos_deck_a,
+        on_duration_change=_on_dur_deck_a,
+    )
+    deck_b = fta.Audio(
+        autoplay=False,
+        release_mode=fta.ReleaseMode.STOP,
+        on_position_change=_on_pos_deck_b,
+        on_duration_change=_on_dur_deck_b,
+    )
+    page.services.extend([deck_a, deck_b]) if hasattr(page, "services") else page.overlay.extend([deck_a, deck_b])
+
+    def _ruta_para_reproductor_dj(ruta_local):
+        if os.path.exists("/storage/emulated/0"):
+            return ruta_local
+        rel = os.path.relpath(ruta_local, raiz_assets).replace("\\", "/")
+        return f"/{rel}"
+
+    async def _cargar_pista_en_plato(plato, ruta_local, bpm_objetivo=None):
+        titulo = os.path.splitext(os.path.basename(ruta_local))[0]
+        bpm_pista, offset_ms, wf = await asyncio.to_thread(_analizar_beatgrid_pista, ruta_local)
+        rate = 1.0
+        if autodj_sync_bpm and bpm_objetivo and bpm_pista > 0:
+            rate = max(0.84, min(1.16, round(bpm_objetivo / bpm_pista, 3)))
+
+        pitch_pct = round((rate - 1.0) * 100.0, 1)
+        signo = "+" if pitch_pct > 0 else ""
+        src_deck = _ruta_para_reproductor_dj(ruta_local)
+
+        if plato == "A":
+            deck_a_info.update({"ruta": ruta_local, "titulo": titulo, "bpm": bpm_pista, "offset_ms": offset_ms, "pos_ms": 0, "dur_ms": 0, "waveform": wf, "pos_ts": 0.0, "rate": rate})
+            lbl_deck_a_titulo.value = f"Plato A: {titulo}"
+            lbl_deck_a_meta.value = f"BPM: {bpm_pista} • Pitch: {signo}{pitch_pct}%"
+            prog_deck_a.value = 0
+            _pintar_onda_plato("A", 0.0)
+            deck_a.src = src_deck
+            deck_a.playback_rate = rate
+            deck_a.update()
+        else:
+            deck_b_info.update({"ruta": ruta_local, "titulo": titulo, "bpm": bpm_pista, "offset_ms": offset_ms, "pos_ms": 0, "dur_ms": 0, "waveform": wf, "pos_ts": 0.0, "rate": rate})
+            lbl_deck_b_titulo.value = f"Plato B: {titulo}"
+            lbl_deck_b_meta.value = f"BPM: {bpm_pista} • Pitch: {signo}{pitch_pct}%"
+            prog_deck_b.value = 0
+            _pintar_onda_plato("B", 0.0)
+            deck_b.src = src_deck
+            deck_b.playback_rate = rate
+            deck_b.update()
+
+
+    async def _sincronizar_fase_platos(plato_maestro, plato_entrante):
+        info_m = deck_a_info if plato_maestro == "A" else deck_b_info
+        info_e = deck_a_info if plato_entrante == "A" else deck_b_info
+        bpm_m = info_m["bpm"]
+        if bpm_m <= 0:
+            return
+
+        # Calcular la posición REAL al milisegundo usando el reloj desde el último evento
+        ahora = time.monotonic()
+        transcurrido_m = (ahora - info_m.get("pos_ts", ahora)) * 1000.0 * info_m.get("rate", 1.0) if info_m["sonando"] else 0.0
+        pos_m_real = info_m["pos_ms"] + transcurrido_m
+
+        transcurrido_e = (ahora - info_e.get("pos_ts", ahora)) * 1000.0 * info_e.get("rate", 1.0) if info_e["sonando"] else 0.0
+        pos_e_real = info_e["pos_ms"] + transcurrido_e
+
+        # Duración real de 1 golpe en tiempo de reloj (teniendo en cuenta el rate del maestro)
+        rate_m = info_m.get("rate", 1.0) or 1.0
+        rate_e = info_e.get("rate", 1.0) or 1.0
+        beat_ms_archivo_m = 60000.0 / bpm_m
+        beat_ms_archivo_e = 60000.0 / (info_e["bpm"] if info_e["bpm"] > 0 else bpm_m)
+
+        # Compensar latencia fija del comando seek (~65ms) en el plato entrante
+        latencia_seek_ms = 65.0 * rate_e
+
+        # Fase actual del golpe en el plato maestro (en posición de archivo)
+        fase_m_archivo = (pos_m_real - info_m.get("offset_ms", 0)) % beat_ms_archivo_m
+        # Convertir esa fracción de golpe al equivalente de archivo del plato entrante
+        proporcion_golpe = fase_m_archivo / beat_ms_archivo_m
+        fase_e_archivo = proporcion_golpe * beat_ms_archivo_e
+
+        offset_e = info_e.get("offset_ms", 0)
+        if pos_e_real < 2000 and info_e["dur_ms"] > 35000:
+            pos_e_real = 15000
+
+        num_golpe = max(0, round((pos_e_real - offset_e) / beat_ms_archivo_e))
+        seek_destino_ms = int(offset_e + (num_golpe * beat_ms_archivo_e) + fase_e_archivo + latencia_seek_ms)
+
+        if info_e["dur_ms"] > 0:
+            seek_destino_ms = max(0, min(info_e["dur_ms"] - 1000, seek_destino_ms))
+
+        deck_dest = deck_a if plato_entrante == "A" else deck_b
+        await deck_dest.seek(ft.Duration(milliseconds=seek_destino_ms))
+        info_e["pos_ms"] = seek_destino_ms
+        info_e["pos_ts"] = time.monotonic()
+
+
+
+
+
+    async def _ejecutar_transicion_autodj(desde_plato, hacia_plato):
+        nonlocal autodj_en_transicion, plato_activo, indice_autodj, plato_precargado_manual
+        if autodj_en_transicion or not cola_autodj:
+            return
+        autodj_en_transicion = True
+        try:
+            bpm_maestro = deck_a_info["bpm"] if desde_plato == "A" else deck_b_info["bpm"]
+            info_destino = deck_b_info if hacia_plato == "B" else deck_a_info
+
+            # Si cargaste manualmente una pista en el plato destino, la respetamos
+            if plato_precargado_manual == hacia_plato and info_destino["ruta"]:
+                plato_precargado_manual = None
+                if info_destino["ruta"] in cola_autodj:
+                    indice_autodj = cola_autodj.index(info_destino["ruta"])
+                # Ajustar pitch al BPM del plato activo si Sync BPM está activado
+                if autodj_sync_bpm and bpm_maestro > 0 and info_destino["bpm"] > 0:
+                    rate = max(0.84, min(1.16, round(bpm_maestro / info_destino["bpm"], 3)))
+                    deck_dest = deck_b if hacia_plato == "B" else deck_a
+                    deck_dest.playback_rate = rate
+                    deck_dest.update()
+                lbl_estado_autodj.value = f"🎛 Mezclando con tu pista en Plato {hacia_plato}..."
+                _actualizar_cola_dj_ui()
+                page.update()
+            else:
+                # Si no hay nada precargado, tomar la siguiente canción de la cola
+                indice_autodj = (indice_autodj + 1) % len(cola_autodj)
+                siguiente_ruta = cola_autodj[indice_autodj]
+                lbl_estado_autodj.value = f"🎛 Sincronizando golpes hacia Plato {hacia_plato}..."
+                _actualizar_cola_dj_ui()
+                page.update()
+                await _cargar_pista_en_plato(hacia_plato, siguiente_ruta, bpm_objetivo=bpm_maestro)
+                await asyncio.sleep(0.15)
+
+            if hacia_plato == "B":
+                await deck_b.play()
+                deck_b_info["sonando"] = True
+                btn_play_deck_b.icon = ft.Icons.PAUSE
+            else:
+                await deck_a.play()
+                deck_a_info["sonando"] = True
+                btn_play_deck_a.icon = ft.Icons.PAUSE
+
+            await _sincronizar_fase_platos(desde_plato, hacia_plato)
+            lbl_estado_autodj.value = f"🎛 Mezclando en fase ({autodj_crossfade_seg}s)..."
+            page.update()
+
+            pasos = max(10, autodj_crossfade_seg * 4)
+            espera_paso = autodj_crossfade_seg / pasos
+            inicio_cf = 0.0 if hacia_plato == "B" else 1.0
+            fin_cf = 1.0 if hacia_plato == "B" else 0.0
+
+            step = 1
+            while step <= pasos:
+                if not autodj_activo:
+                    break
+                # Si pausas ambos platos manualmente durante la mezcla, esperar sin cortar la transición
+                if not deck_a_info["sonando"] and not deck_b_info["sonando"]:
+                    await asyncio.sleep(0.2)
+                    continue
+
+                progreso = step / pasos
+                pos_actual_cf = inicio_cf + (fin_cf - inicio_cf) * progreso
+                slider_crossfader.value = pos_actual_cf
+                _aplicar_volumen_crossfader(pos_actual_cf)
+                if not app_en_segundo_plano and tabs.selected_index == 7:
+                    page.update()
+                await asyncio.sleep(espera_paso)
+                step += 1
+
+            if autodj_activo:
+                if desde_plato == "A":
+                    await deck_a.pause()
+                    deck_a_info["sonando"] = False
+                    btn_play_deck_a.icon = ft.Icons.PLAY_ARROW
+                    deck_b.playback_rate = 1.0
+                    deck_a_info["rate"] = 1.0
+                    deck_b.update()
+                else:
+                    await deck_b.pause()
+                    deck_b_info["sonando"] = False
+                    btn_play_deck_b.icon = ft.Icons.PLAY_ARROW
+                    deck_a.playback_rate = 1.0
+                    deck_a_info["rate"] = 1.0
+                    deck_a.update()
+
+                plato_activo = hacia_plato
+                lbl_estado_autodj.value = f"▶ AutoDJ activo en Plato {plato_activo}"
+                page.update()
+        finally:
+            autodj_en_transicion = False
+
+            
+    async def cargar_cancion_manual_plato(plato, ruta_local):
+        nonlocal cola_autodj, indice_autodj, plato_activo, plato_precargado_manual
+        if not cola_autodj:
+            cola_autodj = [os.path.join(ruta_actual, f) for f in canciones_locales]
+        if ruta_local in cola_autodj:
+            indice_autodj = cola_autodj.index(ruta_local)
+
+        otro_sonando = (deck_b_info["sonando"] if plato == "A" else deck_a_info["sonando"])
+        bpm_ref = (deck_b_info["bpm"] if plato == "A" else deck_a_info["bpm"]) if otro_sonando else None
+
+        await _cargar_pista_en_plato(plato, ruta_local, bpm_objetivo=bpm_ref)
+        await asyncio.sleep(0.1)
+
+        if otro_sonando:
+            # Si el otro plato ya está sonando, dejamos este listo en pausa para la mezcla
+            plato_precargado_manual = plato
+            if plato == "A":
+                deck_a_info["sonando"] = False
+                btn_play_deck_a.icon = ft.Icons.PLAY_ARROW
+            else:
+                deck_b_info["sonando"] = False
+                btn_play_deck_b.icon = ft.Icons.PLAY_ARROW
+            lbl_estado_autodj.value = f"⏳ Lista en Plato {plato} (entrará en la próxima mezcla)"
+        else:
+            # Si no sonaba nada, arrancamos este plato directamente
+            plato_precargado_manual = None
+            plato_activo = plato
+            if plato == "A":
+                await deck_a.play()
+                deck_a_info["sonando"] = True
+                btn_play_deck_a.icon = ft.Icons.PAUSE
+                slider_crossfader.value = 0.0
+                _aplicar_volumen_crossfader(0.0)
+            else:
+                await deck_b.play()
+                deck_b_info["sonando"] = True
+                btn_play_deck_b.icon = ft.Icons.PAUSE
+                slider_crossfader.value = 1.0
+                _aplicar_volumen_crossfader(1.0)
+            lbl_estado_autodj.value = f"🎧 Sonando en Plato {plato}: {os.path.splitext(os.path.basename(ruta_local))[0]}"
+
+        _actualizar_cola_dj_ui()
+        page.update()
+
+
+
+    async def forzar_mezcla_ahora(e=None):
+        nonlocal autodj_activo, cola_autodj, indice_autodj
+        if autodj_en_transicion:
+            return
+        if not cola_autodj:
+            if not canciones_locales:
+                lbl_estado_autodj.value = "⚠ No hay canciones en la carpeta actual."
+                page.update()
+                return
+            cola_autodj = [os.path.join(ruta_actual, f) for f in canciones_locales]
+            indice_autodj = 0
+
+        autodj_activo = True
+        btn_toggle_autodj.content = "Detener AutoDJ"
+        btn_toggle_autodj.icon = ft.Icons.STOP_ROUNDED
+        btn_toggle_autodj.bgcolor = ft.Colors.RED_700
+
+        destino = "B" if plato_activo == "A" else "A"
+        await _ejecutar_transicion_autodj(plato_activo, destino)
+
+
+    def _actualizar_cola_dj_ui():
+        if not cola_autodj and canciones_locales:
+            cola_autodj.extend([os.path.join(ruta_actual, f) for f in canciones_locales])
+        lista_cola_dj_ui.controls.clear()
+        for idx, r in enumerate(cola_autodj):
+            es_act = (idx == indice_autodj)
+            nombre_pista = os.path.splitext(os.path.basename(r))[0]
+            lista_cola_dj_ui.controls.append(
+                ft.ListTile(
+                    dense=True,
+                    content_padding=ft.Padding.symmetric(horizontal=4, vertical=0),
+                    leading=ft.Icon(
+                        ft.Icons.GRAPHIC_EQ if es_act else ft.Icons.QUEUE_MUSIC,
+                        size=16,
+                        color=ft.Colors.GREEN_400 if es_act else ft.Colors.GREY_500,
+                    ),
+                    title=ft.Text(
+                        f"{idx + 1}. {nombre_pista}",
+                        size=12,
+                        weight=ft.FontWeight.BOLD if es_act else None,
+                        color=ft.Colors.GREEN_300 if es_act else ft.Colors.GREY_200,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                    ),
+                    trailing=ft.Row(
+                        tight=True,
+                        spacing=4,
+                        controls=[
+                            ft.OutlinedButton(
+                                "A",
+                                tooltip="Cargar y sonar en Plato A",
+                                style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=0)),
+                                on_click=lambda _, ruta=r: page.run_task(cargar_cancion_manual_plato, "A", ruta),
+                            ),
+                            ft.OutlinedButton(
+                                "B",
+                                tooltip="Cargar y sonar en Plato B",
+                                style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=8, vertical=0)),
+                                on_click=lambda _, ruta=r: page.run_task(cargar_cancion_manual_plato, "B", ruta),
+                            ),
+                        ],
+                    ),
+                )
+            )
+
+
+    async def iniciar_detener_autodj(e=None):
+        nonlocal autodj_activo, cola_autodj, indice_autodj, plato_activo, plato_precargado_manual
+        if autodj_activo:
+            autodj_activo = False
+            btn_toggle_autodj.content = "Iniciar AutoDJ"
+            btn_toggle_autodj.icon = ft.Icons.PLAY_ARROW
+            btn_toggle_autodj.bgcolor = ft.Colors.GREEN_700
+            lbl_estado_autodj.value = "AutoDJ pausado."
+            try:
+                await deck_a.pause()
+                await deck_b.pause()
+            except Exception:
+                pass
+            deck_a_info["sonando"] = False          # <--- AÑADIDO
+            deck_b_info["sonando"] = False          # <--- AÑADIDO
+            btn_play_deck_a.icon = ft.Icons.PLAY_ARROW  # <--- AÑADIDO
+            btn_play_deck_b.icon = ft.Icons.PLAY_ARROW  # <--- AÑADIDO
+            page.update()
+            return
+
+        if not canciones_locales:
+            lbl_estado_autodj.value = "⚠ No hay canciones en la carpeta actual."
+            page.update()
+            return
+
+        if esta_reproduciendo:
+            await toggle_play_pause(None)
+
+        cola_autodj = [os.path.join(ruta_actual, f) for f in canciones_locales]
+        indice_autodj = 0
+        plato_activo = "A"
+        plato_precargado_manual = None
+        autodj_activo = True
+
+        btn_toggle_autodj.content = "Detener AutoDJ"
+        btn_toggle_autodj.icon = ft.Icons.STOP_ROUNDED
+        btn_toggle_autodj.bgcolor = ft.Colors.RED_700
+        lbl_estado_autodj.value = f"▶ AutoDJ activo (mezcla a los -{autodj_crossfade_seg}s)"
+        _actualizar_cola_dj_ui()
+
+        slider_crossfader.value = 0.0
+        _aplicar_volumen_crossfader(0.0)
+        await _cargar_pista_en_plato("A", cola_autodj[0])
+        await asyncio.sleep(0.1)
+        await deck_a.play()
+        deck_a_info["sonando"] = True
+        btn_play_deck_a.icon = ft.Icons.PAUSE      # <--- AÑADIDO
+        btn_play_deck_b.icon = ft.Icons.PLAY_ARROW # <--- AÑADIDO
+        page.update()
+
+
+    def on_cambiar_tiempo_crossfade(e):
+        nonlocal autodj_crossfade_seg
+        autodj_crossfade_seg = int(e.control.value)
+        lbl_crossfade_sec.value = f"Intercalado: {autodj_crossfade_seg}s"
+        page.update()
+
+    def on_toggle_sync_bpm(e):
+        nonlocal autodj_sync_bpm
+        autodj_sync_bpm = bool(e.control.value)
+        page.update()
+
+    btn_toggle_autodj = ft.Button(
+        "Iniciar AutoDJ",
+        icon=ft.Icons.PLAY_ARROW,
+        bgcolor=ft.Colors.GREEN_700,
+        color=ft.Colors.WHITE,
+        on_click=lambda e: page.run_task(iniciar_detener_autodj, e),
+    )
+    
+    btn_mezclar_ahora = ft.Button(
+        "Mezclar ahora",
+        icon=ft.Icons.SWAP_HORIZ_ROUNDED,
+        bgcolor=ft.Colors.CYAN_800,
+        color=ft.Colors.WHITE,
+        on_click=lambda e: page.run_task(forzar_mezcla_ahora, e),
+    )
+
+    async def toggle_play_deck_a(e=None):
+        if not deck_a_info["ruta"]:
+            return
+        if deck_a_info["sonando"]:
+            await deck_a.pause()
+            deck_a_info["sonando"] = False
+            btn_play_deck_a.icon = ft.Icons.PLAY_ARROW
+        else:
+            await deck_a.play()
+            deck_a_info["sonando"] = True
+            btn_play_deck_a.icon = ft.Icons.PAUSE
+        page.update()
+
+    async def toggle_play_deck_b(e=None):
+        if not deck_b_info["ruta"]:
+            return
+        if deck_b_info["sonando"]:
+            await deck_b.pause()
+            deck_b_info["sonando"] = False
+            btn_play_deck_b.icon = ft.Icons.PLAY_ARROW
+        else:
+            await deck_b.play()
+            deck_b_info["sonando"] = True
+            btn_play_deck_b.icon = ft.Icons.PAUSE
+        page.update()
+
+    btn_play_deck_a = ft.IconButton(
+        icon=ft.Icons.PLAY_ARROW,
+        icon_size=22,
+        icon_color=ft.Colors.CYAN_300,
+        tooltip="Play / Pausa Plato A",
+        on_click=lambda e: page.run_task(toggle_play_deck_a, e),
+    )
+
+    btn_play_deck_b = ft.IconButton(
+        icon=ft.Icons.PLAY_ARROW,
+        icon_size=22,
+        icon_color=ft.Colors.AMBER_300,
+        tooltip="Play / Pausa Plato B",
+        on_click=lambda e: page.run_task(toggle_play_deck_b, e),
+    )
+
+    def _ajustar_bpm_plato(plato, delta_bpm):
+        info = deck_a_info if plato == "A" else deck_b_info
+        if not info["ruta"]:
+            return
+        nuevo_bpm = round(max(60.0, min(200.0, info["bpm"] + delta_bpm)), 1)
+        info["bpm"] = nuevo_bpm
+
+        # Guardar este nuevo BPM como referencia real de la canción
+        offset_actual = cache_bpm_dj.get(info["ruta"], (nuevo_bpm, 0))[1]
+        cache_bpm_dj[info["ruta"]] = (nuevo_bpm, offset_actual)
+        _guardar_bpm_disco()
+
+        # Mantener velocidad normal sobre el nuevo BPM calibrado (o sincronizar si el otro suena)
+        otro = deck_b_info if plato == "A" else deck_a_info
+        if autodj_sync_bpm and otro["sonando"] and otro["bpm"] > 0:
+            rate = max(0.75, min(1.30, round(otro["bpm"] / nuevo_bpm, 3)))
+        else:
+            rate = 1.0
+
+        info["rate"] = rate  # <--- MOVIDO AQUÍ ABAJO
+        pitch_pct = round((rate - 1.0) * 100.0, 1)
+        signo = "+" if pitch_pct > 0 else ""
+
+        if plato == "A":
+            deck_a.playback_rate = rate
+            deck_a.update()
+            lbl_deck_a_meta.value = f"BPM: {nuevo_bpm} ({signo}{pitch_pct}%)"
+        else:
+            deck_b.playback_rate = rate
+            deck_b.update()
+            lbl_deck_b_meta.value = f"BPM: {nuevo_bpm} ({signo}{pitch_pct}%)"
+        page.update()
+
+
+
+    async def _sync_manual_plato(plato_a_sincronizar):
+        maestro = "B" if plato_a_sincronizar == "A" else "A"
+        info_m = deck_a_info if maestro == "A" else deck_b_info
+        info_e = deck_a_info if plato_a_sincronizar == "A" else deck_b_info
+        if not info_m["ruta"] or not info_e["ruta"]:
+            return
+
+        # Igualar BPM al del otro plato
+        bpm_objetivo = info_m["bpm"]
+        info_e["bpm"] = bpm_objetivo
+        bpm_base = cache_bpm_dj.get(info_e["ruta"], (bpm_objetivo, 0))[0]
+        rate = max(0.75, min(1.30, round(bpm_objetivo / max(1.0, bpm_base), 3)))
+        info_e["rate"] = rate  # <--- MOVIDO Y CORREGIDO (info_e)
+        pitch_pct = round((rate - 1.0) * 100.0, 1)
+        signo = "+" if pitch_pct > 0 else ""
+
+        if plato_a_sincronizar == "A":
+            deck_a.playback_rate = rate
+            deck_a.update()
+            lbl_deck_a_meta.value = f"BPM: {bpm_objetivo} ({signo}{pitch_pct}%)"
+        else:
+            deck_b.playback_rate = rate
+            deck_b.update()
+            lbl_deck_b_meta.value = f"BPM: {bpm_objetivo} ({signo}{pitch_pct}%)"
+
+        # Alinear el golpe de bombo (fase)
+        await _sincronizar_fase_platos(maestro, plato_a_sincronizar)
+        lbl_estado_autodj.value = f"🔄 Plato {plato_a_sincronizar} sincronizado a {bpm_objetivo} BPM"
+        page.update()
+
+        
+    taps_tempo_a = []
+    taps_tempo_b = []
+
+    def registrar_tap_tempo(plato):
+        ahora = time.monotonic()
+        lista_taps = taps_tempo_a if plato == "A" else taps_tempo_b
+        info = deck_a_info if plato == "A" else deck_b_info
+        if not info["ruta"]:
+            return
+
+        # Reiniciar si han pasado más de 2.5 segundos desde el último toque
+        if lista_taps and (ahora - lista_taps[-1]) > 2.5:
+            lista_taps.clear()
+
+        lista_taps.append(ahora)
+        if len(lista_taps) > 8:
+            del lista_taps[0]
+
+        if len(lista_taps) >= 2:
+            intervalos = [lista_taps[i] - lista_taps[i - 1] for i in range(1, len(lista_taps))]
+            media_seg = sum(intervalos) / len(intervalos)
+            if media_seg > 0:
+                bpm_tap = round(max(60.0, min(200.0, 60.0 / media_seg)), 1)
+                info["bpm"] = bpm_tap
+                offset_act = cache_bpm_dj.get(info["ruta"], (bpm_tap, 0))[1]
+                cache_bpm_dj[info["ruta"]] = (bpm_tap, offset_act)
+                _guardar_bpm_disco()
+
+                if plato == "A":
+                    lbl_deck_a_meta.value = f"BPM: {bpm_tap} (Tap x{len(lista_taps)})"
+                else:
+                    lbl_deck_b_meta.value = f"BPM: {bpm_tap} (Tap x{len(lista_taps)})"
+                page.update()
+
+    async def sincronizar_ambos_platos(e=None):
+        if not deck_a_info["ruta"] or not deck_b_info["ruta"]:
+            lbl_estado_autodj.value = "⚠ Carga una canción en ambos platos para sincronizar."
+            page.update()
+            return
+
+        # Decidir cuál manda (maestro) y cuál se sincroniza (esclavo)
+        if deck_a_info["sonando"] and not deck_b_info["sonando"]:
+            maestro, esclavo = "A", "B"
+        elif deck_b_info["sonando"] and not deck_a_info["sonando"]:
+            maestro, esclavo = "B", "A"
+        else:
+            # Si ambos suenan (o ambos están en pausa), manda el plato activo según el crossfader
+            maestro = "A" if slider_crossfader.value <= 0.5 else "B"
+            esclavo = "B" if maestro == "A" else "A"
+
+        await _sync_manual_plato(esclavo)
+
+
+    vista_dj = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+        expand=True,
+        content=ft.Column(
+            spacing=8,
+            expand=True,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    wrap=True,
+                    controls=[
+                        ft.Row(
+                            spacing=6,
+                            controls=[btn_toggle_autodj, btn_mezclar_ahora],
+                        ),
+                        ft.Row(
+                            spacing=4,
+                            controls=[
+                                ft.Text("Sync BPM", size=12),
+                                ft.Switch(value=True, active_color=ft.Colors.CYAN_300, on_change=on_toggle_sync_bpm),
+                            ],
+                        ),
+                    ],
+                ),
+
+                lbl_estado_autodj,
+                ft.Row(
+                    spacing=8,
+                    controls=[
+                        ft.Container(
+                            expand=True,
+                            padding=8,
+                            bgcolor=ft.Colors.GREY_900,
+                            border_radius=8,
+                            border=ft.Border.all(1, ft.Colors.CYAN_700),
+                            content=ft.Column([
+                                ft.Row([ft.Container(content=lbl_deck_a_titulo, expand=True), btn_play_deck_a], spacing=2),
+                                lbl_deck_a_meta,
+                                ft.Container(
+                                    padding=ft.Padding.symmetric(vertical=2),
+                                    content=onda_deck_a_row,
+                                ),
+                                ft.Row(
+                                    spacing=1,
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.IconButton(icon=ft.Icons.FAST_REWIND_ROUNDED, icon_size=16, tooltip="Atrasar golpe (-30ms)", on_click=lambda _: page.run_task(_nudge_fase_plato, "A", -30)),
+                                        ft.IconButton(icon=ft.Icons.REMOVE_CIRCLE_OUTLINE, icon_size=16, tooltip="-0.5 BPM", on_click=lambda _: _ajustar_bpm_plato("A", -0.5)),
+                                        ft.OutlinedButton("SYNC", style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=6, vertical=0)), on_click=lambda _: page.run_task(_sync_manual_plato, "A")),
+                                        ft.IconButton(icon=ft.Icons.ADD_CIRCLE_OUTLINE, icon_size=16, tooltip="+0.5 BPM", on_click=lambda _: _ajustar_bpm_plato("A", 0.5)),
+                                        ft.IconButton(icon=ft.Icons.FAST_FORWARD_ROUNDED, icon_size=16, tooltip="Adelantar golpe (+30ms)", on_click=lambda _: page.run_task(_nudge_fase_plato, "A", 30)),
+                                    ],
+                                ),
+                                prog_deck_a,
+                            ], spacing=2),
+                        ),
+                        ft.Container(
+                            expand=True,
+                            padding=8,
+                            bgcolor=ft.Colors.GREY_900,
+                            border_radius=8,
+                            border=ft.Border.all(1, ft.Colors.AMBER_700),
+                            content=ft.Column([
+                                ft.Row([ft.Container(content=lbl_deck_b_titulo, expand=True), btn_play_deck_b], spacing=2),
+                                lbl_deck_b_meta,
+                                ft.Container(
+                                    padding=ft.Padding.symmetric(vertical=2),
+                                    content=onda_deck_b_row,
+                                ),
+                                ft.Row(
+                                    spacing=1,
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.IconButton(icon=ft.Icons.FAST_REWIND_ROUNDED, icon_size=16, tooltip="Atrasar golpe (-30ms)", on_click=lambda _: page.run_task(_nudge_fase_plato, "B", -30)),
+                                        ft.IconButton(icon=ft.Icons.REMOVE_CIRCLE_OUTLINE, icon_size=16, tooltip="-0.5 BPM", on_click=lambda _: _ajustar_bpm_plato("B", -0.5)),
+                                        ft.OutlinedButton("SYNC", style=ft.ButtonStyle(padding=ft.Padding.symmetric(horizontal=6, vertical=0)), on_click=lambda _: page.run_task(_sync_manual_plato, "B")),
+                                        ft.IconButton(icon=ft.Icons.ADD_CIRCLE_OUTLINE, icon_size=16, tooltip="+0.5 BPM", on_click=lambda _: _ajustar_bpm_plato("B", 0.5)),
+                                        ft.IconButton(icon=ft.Icons.FAST_FORWARD_ROUNDED, icon_size=16, tooltip="Adelantar golpe (+30ms)", on_click=lambda _: page.run_task(_nudge_fase_plato, "B", 30)),
+                                    ],
+                                ),
+                                prog_deck_b,
+                            ], spacing=2),
+                        ),
+                    ],
+                ),
+                ft.Container(
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Button(
+                        "SINCRONIZAR GOLPES (BEAT SYNC)",
+                        icon=ft.Icons.SYNC_ROUNDED,
+                        bgcolor=ft.Colors.BLUE_700,
+                        color=ft.Colors.WHITE,
+                        on_click=lambda e: page.run_task(sincronizar_ambos_platos, e),
+                    ),
+                ),
+
+
+
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                    bgcolor=ft.Colors.GREY_900,
+                    border_radius=8,
+                    content=ft.Column(
+                        spacing=0,
+                        controls=[
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Text("DECK A", size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.CYAN_300),
+                                    ft.Text("CROSSFADER", size=10, color=ft.Colors.GREY_400),
+                                    ft.Text("DECK B", size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_300),
+                                ],
+                            ),
+                            slider_crossfader,
+                        ],
+                    ),
+                ),
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        lbl_crossfade_sec,
+                        ft.Slider(
+                            min=5,
+                            max=30,
+                            divisions=25,
+                            value=15,
+                            expand=True,
+                            active_color=ft.Colors.GREEN_400,
+                            on_change=on_cambiar_tiempo_crossfade,
+                        ),
+                    ],
+                ),
+                ft.Divider(height=1),
+                ft.Text("Cola de sesión AutoDJ (carpeta actual):", size=12, weight=ft.FontWeight.BOLD),
+                lista_cola_dj_ui,
+            ],
+        ),
+    )
+    # ================= FIN MODO AUTODJ =================
 
 
 
@@ -4179,9 +5193,15 @@ def main(page: ft.Page):
 
     tabs = ft.Tabs(
         selected_index=0,
-        length=7,
+        length=8,
         expand=True,
-        on_change=lambda e: generar_sugerencias_historial() if e.control.selected_index == 6 else None,
+        on_change=lambda e: (
+            generar_sugerencias_historial()
+            if e.control.selected_index == 6
+            else (_actualizar_cola_dj_ui(), page.update())
+            if e.control.selected_index == 7
+            else None
+        ),
         content=ft.Column(
             expand=True,
             controls=[
@@ -4239,6 +5259,12 @@ def main(page: ft.Page):
                                         ),
                                     ),
                                 ),
+                                ft.Tab(
+                                    label="DJ",
+                                    icon=ft.Icon(ft.Icons.EQUALIZER_ROUNDED, color=ft.Colors.CYAN_300),
+                                ),
+
+                                
 
                             ],
                         ),
@@ -4255,6 +5281,7 @@ def main(page: ft.Page):
                         vista_spotify,
                         vista_historial,
                         vista_sugerencias,
+                        vista_dj,
                     ],
                 ),
             ],
@@ -4765,7 +5792,8 @@ def main(page: ft.Page):
 
     async def inicializar_app():
         limpiar_temporales_stream()
-        _cargar_historial_disco()         
+        _cargar_historial_disco()        
+        _cargar_bpm_disco()
         actualizar_lista_historial_ui() 
         generar_sugerencias_historial()
         try:
