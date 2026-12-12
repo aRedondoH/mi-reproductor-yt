@@ -375,6 +375,8 @@ def main(page: ft.Page):
         mi_token = token_reproduccion
         anterior_idx = indice_actual
         indice_actual = indice
+        nonlocal url_stream_actual
+        url_stream_actual = None
         titulo_stream_actual = None
 
         nombre = canciones_locales[indice_actual]
@@ -387,6 +389,10 @@ def main(page: ft.Page):
             
         if panel_cola_abierto:
             actualizar_lista_cola_ui()
+         
+        if panel_caratula_abierto:
+            actualizar_panel_caratula()
+
 
 
         if not app_en_segundo_plano:
@@ -410,6 +416,12 @@ def main(page: ft.Page):
             ignorar_estados_hasta = time.monotonic() + 1.2
             ruta_completa = os.path.join(ruta_actual, nombre) if os.path.exists("/storage/emulated/0") else f"/{nombre}"
 
+            if os.path.exists("/storage/emulated/0"):
+                ruta_completa = os.path.join(ruta_actual, nombre)
+            else:
+                rel = os.path.relpath(os.path.join(ruta_actual, nombre), raiz_assets).replace("\\", "/")
+                ruta_completa = f"/{rel}"
+
             try:
                 if video_player:
                     configurar_modo_visual_video(False)
@@ -424,6 +436,8 @@ def main(page: ft.Page):
 
                     await video_player.jump_to(indice_actual)
                     await video_player.play()
+                    if pitch_porcentaje != 0.0:
+                        _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
                     btn_play_pause.icon = ft.Icons.PAUSE
                     if not app_en_segundo_plano:
@@ -434,11 +448,20 @@ def main(page: ft.Page):
                     await asyncio.sleep(0.05)
                     if mi_token != token_reproduccion:
                         return
-                    await audio_player.play()
-                    esta_reproduciendo = True
-                    btn_play_pause.icon = ft.Icons.PAUSE
+                    try:
+                        await asyncio.wait_for(audio_player.play(), timeout=5.0)
+                        if pitch_porcentaje != 0.0:
+                            _aplicar_pitch_al_motor()
+                        esta_reproduciendo = True
+                        btn_play_pause.icon = ft.Icons.PAUSE
+                    except Exception:
+                        esta_reproduciendo = False
+                        btn_play_pause.icon = ft.Icons.PLAY_ARROW
                     if not app_en_segundo_plano:
                         page.update()
+
+
+
                 registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
                 await actualizar_notificacion_bloqueo()
             finally:
@@ -749,6 +772,24 @@ def main(page: ft.Page):
             caratulas_buscadas.discard(k)
         page.run_thread(descargar_caratulas_faltantes)
 
+    filtro_biblioteca = ""
+    fila_subcarpetas_ui = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6, visible=False)
+
+    def filtrar_biblioteca_local(e):
+        nonlocal filtro_biblioteca
+        filtro_biblioteca = (e.control.value or "").strip().lower()
+        actualizar_lista_ui()
+
+    txt_filtro_musica = ft.TextField(
+        hint_text="Filtrar canciones en esta carpeta...",
+        prefix_icon=ft.Icons.SEARCH,
+        height=38,
+        text_size=13,
+        content_padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+        border=ft.OutlineInputBorder(border_radius=8),
+        on_change=filtrar_biblioteca_local,
+    )
+
 
     def escanear_canciones(e=None):
         nonlocal canciones_locales, indice_actual
@@ -760,6 +801,34 @@ def main(page: ft.Page):
             ]
             archivos.sort(key=lambda x: os.path.getmtime(os.path.join(ruta_actual, x)), reverse=True)
             canciones_locales = archivos
+            subcarpetas = sorted([
+                d for d in os.listdir(ruta_actual)
+                if os.path.isdir(os.path.join(ruta_actual, d)) and not d.startswith(".")
+            ])
+            chips_carpetas = []
+            padre = os.path.dirname(ruta_actual)
+            if padre and padre != ruta_actual and os.path.isdir(padre):
+                chips_carpetas.append(
+                    ft.Chip(
+                        leading=ft.Icon(ft.Icons.ARROW_UPWARD, size=14),
+                        label=ft.Text("..", size=11),
+                        tooltip="Volver a carpeta anterior",
+                        on_click=lambda _, p=padre: establecer_carpeta(p),
+                    )
+                )
+            for sub in subcarpetas:
+                ruta_sub = os.path.join(ruta_actual, sub)
+                chips_carpetas.append(
+                    ft.Chip(
+                        leading=ft.Icon(ft.Icons.FOLDER, size=14, color=ft.Colors.AMBER_300),
+                        label=ft.Text(sub, size=11),
+                        on_click=lambda _, r=ruta_sub: establecer_carpeta(r),
+                    )
+                )
+
+            fila_subcarpetas_ui.controls = chips_carpetas
+            fila_subcarpetas_ui.visible = bool(chips_carpetas)
+
         except Exception as err:
             canciones_locales = []
             lista_canciones_ui.controls.clear()
@@ -789,6 +858,9 @@ def main(page: ft.Page):
     def actualizar_lista_ui():
         lista_canciones_ui.controls.clear()
         for i, archivo in enumerate(canciones_locales):
+            if filtro_biblioteca and filtro_biblioteca not in archivo.lower():
+                continue
+
             es_actual = (i == indice_actual)
             ruta_caratula = obtener_caratula(archivo)
 
@@ -1238,10 +1310,13 @@ def main(page: ft.Page):
                 ft.IconButton(icon=ft.Icons.REFRESH, tooltip="Actualizar", on_click=escanear_canciones),
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
             ft.Row([ft.Icon(ft.Icons.FOLDER, size=14, color=ft.Colors.GREY_400), lbl_ruta_actual]),
+            fila_subcarpetas_ui,
+            txt_filtro_musica,
             ft.Divider(height=1),
             lista_canciones_ui
         ], expand=True, spacing=8)
     )
+
 
 
     vista_descargador = ft.Container(
@@ -1526,6 +1601,8 @@ def main(page: ft.Page):
     async def reproducir_video_youtube(video_url, titulo, idx_lista=None):
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt
         indice_actual = -1
+        nonlocal url_stream_actual
+        url_stream_actual = video_url
         if idx_lista is not None:
             indice_video_yt = idx_lista
 
@@ -1537,6 +1614,10 @@ def main(page: ft.Page):
             cargar_lyrics_cancion_actual(titulo_custom=titulo)
         if panel_cola_abierto:
             actualizar_lista_cola_ui()
+        if panel_caratula_abierto:
+            actualizar_panel_caratula()
+
+
         page.update()
 
         try:
@@ -1572,6 +1653,8 @@ def main(page: ft.Page):
                 await asyncio.sleep(0.1)
                 await video_player.jump_to(0)
                 await video_player.play()
+                if pitch_porcentaje != 0.0:
+                    _aplicar_pitch_al_motor()
                 esta_reproduciendo = True
                 btn_play_pause.icon = ft.Icons.PAUSE
                 page.update()
@@ -1580,9 +1663,12 @@ def main(page: ft.Page):
                 audio_player.update()
                 await asyncio.sleep(0.1)
                 await audio_player.play()
+                if pitch_porcentaje != 0.0:
+                    _aplicar_pitch_al_motor()
                 esta_reproduciendo = True
                 btn_play_pause.icon = ft.Icons.PAUSE
                 page.update()
+
 
             registrar_en_historial(titulo_final, "stream", video_url)
             page.run_task(actualizar_notificacion_bloqueo, titulo_custom=titulo_final)
@@ -4393,11 +4479,207 @@ def main(page: ft.Page):
         on_click=toggle_panel_cola,
     )
     
+    panel_caratula_abierto = False
+    url_stream_actual = None
+
+    img_caratula_grande = ft.Image(
+        src="",
+        width=130,
+        height=130,
+        fit=ft.BoxFit.COVER,
+        border_radius=12,
+        visible=False,
+    )
+    icono_caratula_grande = ft.Container(
+        width=130,
+        height=130,
+        border_radius=12,
+        bgcolor=ft.Colors.GREY_800,
+        alignment=ft.Alignment.CENTER,
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=64, color=ft.Colors.AMBER_300),
+    )
+
+    lbl_titulo_expandido = ft.Text(
+        "Ninguna canción",
+        size=15,
+        weight=ft.FontWeight.BOLD,
+        max_lines=2,
+        overflow=ft.TextOverflow.ELLIPSIS,
+        text_align=ft.TextAlign.CENTER,
+    )
+
+    pitch_porcentaje = 0.0
+    url_stream_actual = None
+
+    lbl_pitch_valor = ft.Text(
+        "PITCH: 0.0%",
+        size=12,
+        weight=ft.FontWeight.BOLD,
+        color=ft.Colors.AMBER_300,
+    )
+
+    def _aplicar_pitch_al_motor():
+        factor = round(1.0 + (pitch_porcentaje / 100.0), 3)
+        try:
+            if video_player:
+                video_player.playback_rate = factor
+                if hasattr(video_player, "pitch"):
+                    video_player.pitch = factor
+                video_player.update()
+            else:
+                audio_player.playback_rate = factor
+                if hasattr(audio_player, "pitch"):
+                    audio_player.pitch = factor
+                audio_player.update()
+        except Exception:
+            pass
+
+    def on_pitch_change(e):
+        nonlocal pitch_porcentaje
+        val = round(float(e.control.value), 1)
+        # Efecto "imán" en el centro (0%) como en las mesas de mezclas reales
+        if abs(val) <= 0.4:
+            val = 0.0
+            e.control.value = 0.0
+        pitch_porcentaje = val
+        signo = "+" if val > 0 else ""
+        lbl_pitch_valor.value = f"PITCH: {signo}{val:.1f}%"
+        lbl_pitch_valor.color = ft.Colors.AMBER_300 if val == 0.0 else ft.Colors.CYAN_300
+        _aplicar_pitch_al_motor()
+        page.update()
+
+    def reset_pitch(e=None):
+        nonlocal pitch_porcentaje
+        pitch_porcentaje = 0.0
+        slider_pitch.value = 0.0
+        lbl_pitch_valor.value = "PITCH: 0.0%"
+        lbl_pitch_valor.color = ft.Colors.AMBER_300
+        _aplicar_pitch_al_motor()
+        page.update()
+
+    slider_pitch = ft.Slider(
+        min=-16.0,
+        max=16.0,
+        divisions=320,
+        value=0.0,
+        active_color=ft.Colors.CYAN_300,
+        inactive_color=ft.Colors.GREY_700,
+        expand=True,
+        on_change=on_pitch_change,
+    )
+
+    control_pitch_dj = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+        bgcolor=ft.Colors.GREY_900,
+        border_radius=8,
+        border=ft.Border.all(1, ft.Colors.GREY_800),
+        content=ft.Column(
+            spacing=0,
+            tight=True,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text("-16%", size=10, color=ft.Colors.GREY_500),
+                        lbl_pitch_valor,
+                        ft.Row(
+                            spacing=2,
+                            tight=True,
+                            controls=[
+                                ft.Text("+16%", size=10, color=ft.Colors.GREY_500),
+                                ft.IconButton(
+                                    icon=ft.Icons.RESTART_ALT_ROUNDED,
+                                    icon_size=16,
+                                    tooltip="Resetear Pitch a 0%",
+                                    on_click=reset_pitch,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                slider_pitch,
+            ],
+        ),
+    )
+
+   
+
+
+    btn_guardar_stream = ft.Button(
+        "Guardar en Mi Música",
+        icon=ft.Icons.DOWNLOAD,
+        visible=False,
+        on_click=lambda _: iniciar_descarga_desde_busqueda(url_stream_actual, 1) if url_stream_actual else None,
+    )
+
+    def actualizar_panel_caratula():
+        lbl_titulo_expandido.value = lbl_cancion_actual.value
+        ruta_img = None
+        if 0 <= indice_actual < len(canciones_locales):
+            ruta_img = obtener_caratula(canciones_locales[indice_actual])
+            btn_guardar_stream.visible = False
+        else:
+            btn_guardar_stream.visible = bool(url_stream_actual and lbl_tiempo.value != "EN DIRECTO")
+
+        if ruta_img and os.path.isfile(ruta_img):
+            img_caratula_grande.src = ruta_img
+            img_caratula_grande.visible = True
+            icono_caratula_grande.visible = False
+        else:
+            img_caratula_grande.visible = False
+            icono_caratula_grande.visible = True
+
+    def toggle_panel_caratula(e=None):
+        nonlocal panel_caratula_abierto, panel_lyrics_abierto, panel_cola_abierto
+        panel_caratula_abierto = not panel_caratula_abierto
+        panel_caratula.visible = panel_caratula_abierto
+
+        if panel_caratula_abierto:
+            # Cerrar lyrics o cola si estaban abiertos para que no ocupe toda la pantalla
+            panel_lyrics_abierto = False
+            panel_lyrics.visible = False
+            btn_ver_lyrics.icon = ft.Icons.LYRICS_OUTLINED
+            btn_ver_lyrics.icon_color = None
+            panel_cola_abierto = False
+            panel_cola.visible = False
+            btn_ver_cola.icon_color = None
+            actualizar_panel_caratula()
+        page.update()
+
+    panel_caratula = ft.Container(
+        visible=False,
+        padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+        margin=ft.Margin.only(bottom=6),
+        bgcolor=ft.Colors.BLACK_54,
+        border_radius=10,
+        border=ft.Border.all(1, ft.Colors.GREY_800),
+        content=ft.Column(
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=8,
+            controls=[
+                ft.Stack([icono_caratula_grande, img_caratula_grande]),
+                lbl_titulo_expandido,
+                control_pitch_dj,
+                btn_guardar_stream,
+            ],
+        ),
+    )
+
 
     fila_titulo_reproductor = ft.Row([
-        ft.Container(content=lbl_cancion_actual, expand=True),
+        ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color=ft.Colors.AMBER_300),
+                ft.Container(content=lbl_cancion_actual, expand=True),
+            ], spacing=6),
+            expand=True,
+            ink=True,
+            on_click=toggle_panel_caratula,
+            tooltip="Toca para ver carátula y velocidad",
+        ),
         lbl_tiempo,
     ])
+
 
     fila_controles_centrales = ft.Row(
         [
@@ -4419,7 +4701,7 @@ def main(page: ft.Page):
     reproductor_minimizado = False
 
     def toggle_minimizar_reproductor(e=None):
-        nonlocal reproductor_minimizado, panel_lyrics_abierto, panel_cola_abierto
+        nonlocal reproductor_minimizado, panel_lyrics_abierto, panel_cola_abierto, panel_caratula_abierto
         reproductor_minimizado = not reproductor_minimizado
 
         # Ocultar o mostrar las filas del reproductor
@@ -4430,6 +4712,8 @@ def main(page: ft.Page):
 
         # Si se minimiza, cerrar también lyrics y cola para que no ocupen espacio
         if reproductor_minimizado:
+            panel_caratula_abierto = False
+            panel_caratula.visible = False
             if panel_lyrics_abierto:
                 panel_lyrics_abierto = False
                 panel_lyrics.visible = False
@@ -4463,6 +4747,7 @@ def main(page: ft.Page):
         bgcolor=ft.Colors.GREY_900,
         border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.GREY_800)),
         content=ft.Column([
+            panel_caratula,
             panel_lyrics,
             panel_cola,
             fila_titulo_reproductor,
@@ -4474,6 +4759,7 @@ def main(page: ft.Page):
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         ], spacing=0),
     )
+
 
 
 
@@ -4531,11 +4817,10 @@ def main(page: ft.Page):
             page.run_task(cargar_playlists_spotify)
 
 
-        
-        # Restaurar última canción y posición guardada
+        # Restaurar última canción y posición guardada (solo en nativo/móvil para evitar bloqueo de autoplay web)
         ultima_cancion = await prefs.get("ultima_cancion")
         ultima_pos = await prefs.get("ultima_posicion_ms")
-        if ultima_cancion and ultima_cancion in canciones_locales:
+        if ultima_cancion and ultima_cancion in canciones_locales and not page.web:
             idx_restaurar = canciones_locales.index(ultima_cancion)
             pos_ms = int(ultima_pos or 0)
             await reproducir_indice(idx_restaurar)
@@ -4546,6 +4831,7 @@ def main(page: ft.Page):
                     await video_player.seek(destino)
                 else:
                     await audio_player.seek(destino)
+
 
 
 
