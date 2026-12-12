@@ -96,7 +96,7 @@ def main(page: ft.Page):
     async def _enviar_notificacion_async(titulo, ruta_caratula, reproduciendo, progreso_ms=0, duracion_ms=0, con_delay=True):
         nonlocal ultima_caratula_cache
         if con_delay:
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.1)
 
         texto_boton = "   ❚❚   " if reproduciendo else "   ▶   "
         large_icon = None
@@ -121,26 +121,23 @@ def main(page: ft.Page):
             else f"{formatear_tiempo(progreso_ms)} / {formatear_tiempo(duracion_ms)}"
         )
 
-        android_kwargs = dict(
+        # Usar ftn.AndroidProgress oficial para que Android pinte la barra
+        barra_android = (
+            ftn.AndroidProgress(value=val_prog, max=max_prog)
+            if (max_prog > 0 and hasattr(ftn, "AndroidProgress"))
+            else None
+        )
+
+        android_opts = ftn.AndroidOptions(
             ongoing=reproduciendo,
             silent=True,
             only_alert_once=True,
             large_icon=large_icon,
+            progress=barra_android,
             category=ftn.AndroidCategory.TRANSPORT,
             visibility=ftn.AndroidVisibility.PUBLIC,
+            priority=ftn.AndroidPriority.HIGH,
         )
-        if max_prog > 0:
-            android_kwargs["progress"] = val_prog
-            android_kwargs["max_progress"] = max_prog
-            android_kwargs["indeterminate"] = False
-
-        try:
-            android_opts = ftn.AndroidOptions(**android_kwargs)
-        except TypeError:
-            # Respaldo si la versión instalada de flet_notifications no soporta progress
-            for k in ("progress", "max_progress", "indeterminate"):
-                android_kwargs.pop(k, None)
-            android_opts = ftn.AndroidOptions(**android_kwargs)
 
         try:
             await asyncio.wait_for(
@@ -173,10 +170,11 @@ def main(page: ft.Page):
                     ],
                     options=ftn.NotificationOptions(android=android_opts),
                 ),
-                timeout=1.5,
+                timeout=1.0,
             )
         except Exception:
             pass
+
 
     async def actualizar_notificacion_bloqueo(titulo_custom=None, caratula_custom=None, progreso_ms=None, duracion_ms=None):
         nonlocal tarea_notif_pendiente, titulo_stream_actual, caratula_stream_actual
@@ -287,7 +285,7 @@ def main(page: ft.Page):
                 ultimo_guardado_pos = ahora
                 page.run_task(guardar_estado_reproduccion, pos_ms)
             nonlocal ultima_notif_progreso
-            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 2.0:
+            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 1.0:
                 ultima_notif_progreso = ahora
                 page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
             if not app_en_segundo_plano:
@@ -1311,7 +1309,7 @@ def main(page: ft.Page):
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
             nonlocal ultima_notif_progreso
-            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 2.0:
+            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 1.0:
                 ultima_notif_progreso = ahora
                 page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
 
@@ -3138,9 +3136,11 @@ def main(page: ft.Page):
         page.update()
 
         todas_las_canciones = []
-        vistos = set()
 
         for uri, nombre in list(playlists_spotify_cargadas):
+            # Limpiar el nombre de la playlist para que sea válido como carpeta en Android/Windows
+            nombre_carpeta = re.sub(r'[\\/*?:"<>|]', "_", (nombre or "Playlist")).strip().rstrip(".") or "Playlist"
+            vistos_en_playlist = set()
             offset = 0
             limit = 100
             try:
@@ -3172,9 +3172,9 @@ def main(page: ft.Page):
                         )
                         if titulo:
                             consulta = f"{artistas} - {titulo}" if artistas else titulo
-                            if consulta not in vistos:
-                                vistos.add(consulta)
-                                todas_las_canciones.append((f"ytsearch1:{consulta}", consulta))
+                            if consulta not in vistos_en_playlist:
+                                vistos_en_playlist.add(consulta)
+                                todas_las_canciones.append((f"ytsearch1:{consulta}", consulta, nombre_carpeta))
 
                     offset += len(items)
                     if not items or offset >= total_count:
@@ -3212,14 +3212,16 @@ def main(page: ft.Page):
 
                 def _bajar_pista(item):
                     nonlocal completadas, exitosas, fallidas
-                    yt_query, nombre_pista = item
-                    carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
+                    yt_query, nombre_pista, nombre_carpeta = item
+                    carpeta_destino = os.path.join(ruta_actual, nombre_carpeta)
+                    carpeta_caratulas = os.path.join(carpeta_destino, ".caratulas")
                     os.makedirs(carpeta_caratulas, exist_ok=True)
+
                     ydl_opts = {
                         "format": "bestaudio[ext=m4a]/bestaudio/best",
                         "noplaylist": True,
                         "outtmpl": {
-                            "default": f"{ruta_actual}/%(title)s.m4a",
+                            "default": f"{carpeta_destino}/%(title)s.m4a",
                             "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
                         },
                         "writethumbnail": True,
@@ -3239,11 +3241,11 @@ def main(page: ft.Page):
                             incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
                             with ui_lock:
                                 exitosas += 1
-                            log(f"✔ {nombre_pista}")
+                            log(f"✔ [{nombre_carpeta}] {nombre_pista}")
                     except Exception as err:
                         with ui_lock:
                             fallidas += 1
-                        log(f"✖ {nombre_pista}: {str(err)[:50]}")
+                        log(f"✖ [{nombre_carpeta}] {nombre_pista}: {str(err)[:50]}")
                     finally:
                         with ui_lock:
                             completadas += 1
@@ -3269,6 +3271,7 @@ def main(page: ft.Page):
                 descarga_en_curso = False
 
         threading.Thread(target=_lanzar_descarga_masiva, daemon=True).start()
+
 
 
     async def cargar_playlists_spotify(e=None):
@@ -4111,7 +4114,44 @@ def main(page: ft.Page):
                                 ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
                                 ft.Tab(
                                     label="Para ti",
-                                    icon=ft.Icon(ft.Icons.WHATSHOT_ROUNDED, color=ft.Colors.AMBER_300),
+                                    icon=ft.Container(
+                                        width=28,
+                                        height=24,
+                                        content=ft.Stack(
+                                            controls=[
+                                                # Sol brillante arriba a la derecha
+                                                ft.Container(
+                                                    right=1,
+                                                    top=0,
+                                                    content=ft.Icon(
+                                                        ft.Icons.WB_SUNNY_ROUNDED,
+                                                        size=12,
+                                                        color=ft.Colors.AMBER_300,
+                                                    ),
+                                                ),
+                                                # Palmera a la izquierda
+                                                ft.Container(
+                                                    left=0,
+                                                    top=2,
+                                                    content=ft.Icon(
+                                                        ft.Icons.PARK_ROUNDED,
+                                                        size=15,
+                                                        color=ft.Colors.GREEN_400,
+                                                    ),
+                                                ),
+                                                # Auriculares en primer plano
+                                                ft.Container(
+                                                    right=2,
+                                                    bottom=0,
+                                                    content=ft.Icon(
+                                                        ft.Icons.HEADPHONES_ROUNDED,
+                                                        size=18,
+                                                        color=ft.Colors.CYAN_300,
+                                                    ),
+                                                ),
+                                            ],
+                                        ),
+                                    ),
                                 ),
 
                             ],
