@@ -340,6 +340,8 @@ def main(page: ft.Page):
         elif e.state in (fta.AudioState.PAUSED, fta.AudioState.STOPPED):
             if cambiando_pista or ahora < ignorar_estados_hasta:
                 return
+            if video_player and esta_reproduciendo:
+                await video_player.pause()
             esta_reproduciendo = False
             btn_play_pause.icon = ft.Icons.PLAY_ARROW
             btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
@@ -347,6 +349,7 @@ def main(page: ft.Page):
             if not app_en_segundo_plano:
                 page.update()
             page.run_task(actualizar_notificacion_bloqueo)
+
 
 
 
@@ -425,6 +428,7 @@ def main(page: ft.Page):
         indice_actual = indice
         url_stream_actual = None
         titulo_stream_actual = None
+        modo_video_yt = False
 
         nombre = canciones_locales[indice_actual]
         lbl_cancion_actual.value = os.path.splitext(nombre)[0]
@@ -440,11 +444,10 @@ def main(page: ft.Page):
         if tabs.selected_index == 8:
             actualizar_vista_coche()
 
-
         if not app_en_segundo_plano:
             actualizar_lista_ui()
 
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.12)
         if mi_token != token_reproduccion:
             return
 
@@ -453,7 +456,7 @@ def main(page: ft.Page):
                 return
 
             cambiando_pista = True
-            ignorar_estados_hasta = time.monotonic() + 1.2
+            ignorar_estados_hasta = time.monotonic() + 1.5
 
             if os.path.exists("/storage/emulated/0"):
                 ruta_completa = os.path.join(ruta_actual, nombre)
@@ -462,38 +465,48 @@ def main(page: ft.Page):
                 ruta_completa = f"/{rel}"
 
             try:
-                if video_player and modo_video_yt:
-                    try:
-                        await video_player.pause()
-                    except Exception:
-                        pass
-                    configurar_modo_visual_video(False)
-                modo_video_yt = False
-
-                audio_player.src = ruta_completa
-                audio_player.update()
-                await asyncio.sleep(0.05)
-                if mi_token != token_reproduccion:
-                    return
                 try:
+                    await audio_player.pause()
+                except Exception:
+                    pass
+
+                if video_player:
+                    configurar_modo_visual_video(False)
+                    modo_video_yt = False
+                    await video_player.pause()
+                    video_player.playlist = [ftv.VideoMedia(resource=ruta_completa)]
+                    video_player.update()
+                    await asyncio.sleep(0.08)
+                    if mi_token != token_reproduccion:
+                        return
+                    await video_player.jump_to(0)
+                    await video_player.play()
+                    if pitch_porcentaje != 0.0:
+                        _aplicar_pitch_al_motor()
+                    esta_reproduciendo = True
+                    btn_play_pause.icon = ft.Icons.PAUSE
+                    btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                else:
+                    audio_player.src = ruta_completa
+                    audio_player.update()
+                    await asyncio.sleep(0.05)
                     await asyncio.wait_for(audio_player.play(), timeout=5.0)
                     if pitch_porcentaje != 0.0:
                         _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
                     btn_play_pause.icon = ft.Icons.PAUSE
-                except Exception:
-                    esta_reproduciendo = False
-                    btn_play_pause.icon = ft.Icons.PLAY_ARROW
+                    btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+
                 if not app_en_segundo_plano:
                     page.update()
 
                 registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
                 await actualizar_notificacion_bloqueo()
             finally:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.3)
                 if mi_token == token_reproduccion:
                     cambiando_pista = False
-                    ignorar_estados_hasta = time.monotonic() + 0.5
+                    ignorar_estados_hasta = time.monotonic() + 0.6
 
     async def toggle_play_pause(e):
         nonlocal esta_reproduciendo
@@ -501,7 +514,7 @@ def main(page: ft.Page):
             if canciones_locales:
                 await reproducir_indice(0)
             return
-        if video_player and modo_video_yt:
+        if video_player:
             if esta_reproduciendo:
                 await video_player.pause()
                 esta_reproduciendo = False
@@ -509,6 +522,7 @@ def main(page: ft.Page):
                 await video_player.play()
                 esta_reproduciendo = True
             btn_play_pause.icon = ft.Icons.PAUSE if esta_reproduciendo else ft.Icons.PLAY_ARROW
+            btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED if esta_reproduciendo else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             if not app_en_segundo_plano:
                 page.update()
             await actualizar_notificacion_bloqueo()
@@ -517,6 +531,7 @@ def main(page: ft.Page):
                 await audio_player.pause()
             else:
                 await audio_player.play()
+
 
 
     btn_repetir = ft.IconButton(
@@ -593,10 +608,11 @@ def main(page: ft.Page):
         ms_destino = int(e.control.value)
         destino = ft.Duration(milliseconds=ms_destino)
         page.run_task(guardar_estado_reproduccion, ms_destino)
-        if video_player and modo_video_yt:
+        if video_player:
             await video_player.seek(destino)
         else:
             await audio_player.seek(destino)
+
 
 
 
@@ -869,13 +885,8 @@ def main(page: ft.Page):
         playlist_local_cargada = False
         if indice_actual >= len(canciones_locales):
             indice_actual = -1
-        if video_player and canciones_locales and not modo_video_yt:
-            video_player.playlist = [
-                ftv.VideoMedia(resource=os.path.join(ruta_actual, f))
-                for f in canciones_locales
-            ]
-            playlist_local_cargada = True
         actualizar_lista_ui()
+
 
  
 
@@ -1421,7 +1432,12 @@ def main(page: ft.Page):
             if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 1.0:
                 ultima_notif_progreso = ahora
                 page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
-
+            if tabs.selected_index == 8:
+                slider_progreso_coche.max = slider_progreso.max
+                slider_progreso_coche.value = slider_progreso.value
+                lbl_tiempo_coche.value = lbl_tiempo.value
+            if not app_en_segundo_plano:
+                page.update()
             if not app_en_segundo_plano:
                 page.update()
 
@@ -5976,7 +5992,7 @@ def main(page: ft.Page):
     def _aplicar_pitch_al_motor():
         factor = round(1.0 + (pitch_porcentaje / 100.0), 3)
         try:
-            if video_player and modo_video_yt:
+            if video_player:
                 video_player.playback_rate = factor
                 if hasattr(video_player, "pitch"):
                     video_player.pitch = factor
@@ -5988,6 +6004,7 @@ def main(page: ft.Page):
                 audio_player.update()
         except Exception:
             pass
+
 
 
     def on_pitch_change(e):
@@ -6290,7 +6307,12 @@ def main(page: ft.Page):
             await reproducir_indice(idx_restaurar)
             await asyncio.sleep(0.3)
             if pos_ms > 0:
-                await audio_player.seek(ft.Duration(milliseconds=pos_ms))
+                destino = ft.Duration(milliseconds=pos_ms)
+                if video_player:
+                    await video_player.seek(destino)
+                else:
+                    await audio_player.seek(destino)
+
 
 
 
