@@ -113,19 +113,10 @@ def main(page: ft.Page):
                     large_icon = None
 
         es_directo = (lbl_tiempo.value == "EN DIRECTO") or duracion_ms <= 0
-        max_prog = 0 if es_directo else int(duracion_ms // 1000)
-        val_prog = 0 if es_directo else min(int(progreso_ms // 1000), max_prog)
         texto_cuerpo = (
             "En directo" if es_directo
             else f"{formatear_tiempo(progreso_ms)} / {formatear_tiempo(duracion_ms)}"
         )
-
-        extra_opts = {}
-        if hasattr(ftn, "AndroidNotificationStyle"):
-            if hasattr(ftn.AndroidNotificationStyle, "BIG_TEXT"):
-                extra_opts["style"] = ftn.AndroidNotificationStyle.BIG_TEXT
-            elif hasattr(ftn.AndroidNotificationStyle, "MEDIA"):
-                extra_opts["style"] = ftn.AndroidNotificationStyle.MEDIA
 
         android_opts = ftn.AndroidOptions(
             ongoing=reproduciendo,
@@ -135,9 +126,9 @@ def main(page: ft.Page):
             category=ftn.AndroidCategory.TRANSPORT,
             visibility=ftn.AndroidVisibility.PUBLIC,
             priority=ftn.AndroidPriority.MAX,
-            show_when=False,
-            **extra_opts,
         )
+ 
+
 
 
 
@@ -287,7 +278,7 @@ def main(page: ft.Page):
         return f"{s // 60:02d}:{s % 60:02d}"
 
     async def on_position_changed(e: fta.AudioPositionChangeEvent):
-        nonlocal ultimo_guardado_pos, ultima_notif_progreso
+        nonlocal ultimo_guardado_pos
         if lbl_tiempo.value == "EN DIRECTO":
             return
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
@@ -1370,15 +1361,13 @@ def main(page: ft.Page):
                 page.run_task(guardar_estado_reproduccion, pos_ms)
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
-            nonlocal ultima_notif_progreso
             if tabs.selected_index == 8:
                 slider_progreso_coche.max = slider_progreso.max
                 slider_progreso_coche.value = slider_progreso.value
                 lbl_tiempo_coche.value = lbl_tiempo.value
             if not app_en_segundo_plano:
                 page.update()
-            if not app_en_segundo_plano:
-                page.update()
+
 
 
 
@@ -4159,15 +4148,17 @@ def main(page: ft.Page):
             pass
 
     def _analizar_beatgrid_pista(ruta_archivo):
-        if ruta_archivo in cache_bpm_dj and len(cache_bpm_dj[ruta_archivo]) == 4:
+        if ruta_archivo in cache_bpm_dj and len(cache_bpm_dj[ruta_archivo]) == 5:
             return cache_bpm_dj[ruta_archivo]
 
         bpm_calc = 0.0
         offset_ms = 0
         cue_in_ms = 0
+        outro_ms = 0
         waveform = []
         muestras_pcm = None
         sr = 8000
+
 
         try:
             import mutagen
@@ -4224,6 +4215,14 @@ def main(page: ft.Page):
             picos_wf = [max((abs(x) for x in muestras_pcm[i:i + bloque_wf]), default=0) for i in range(0, num_barras * bloque_wf, bloque_wf)]
             max_wf = max(picos_wf) or 1
             waveform = [round(max(0.18, v / max_wf), 2) for v in picos_wf[:num_barras]]
+            
+            dur_est_ms = int((len(muestras_pcm) / sr) * 1000)
+            umbral_silencio = max_wf * 0.06
+            for idx_b in range(len(picos_wf) - 1, int(len(picos_wf) * 0.6), -1):
+                if picos_wf[idx_b] > umbral_silencio:
+                    outro_ms = int(((idx_b + 1) / len(picos_wf)) * dur_est_ms)
+                    break
+
 
             inicio_m = min(sr * 5, len(muestras_pcm) // 6)
             fin_m = min(sr * 55, len(muestras_pcm))
@@ -4283,7 +4282,7 @@ def main(page: ft.Page):
         while bpm_calc > 165.0:
             bpm_calc /= 2.0
 
-        resultado = (round(bpm_calc, 1), int(offset_ms), waveform, int(cue_in_ms))
+        resultado = (round(bpm_calc, 1), int(offset_ms), waveform, int(cue_in_ms), int(outro_ms))
         cache_bpm_dj[ruta_archivo] = resultado
         _guardar_bpm_disco()
         return resultado
@@ -4434,15 +4433,16 @@ def main(page: ft.Page):
         pos = max(0, e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0))
         deck_a_info["pos_ms"] = pos
         deck_a_info["pos_ts"] = time.monotonic()
-        dur = deck_a_info["dur_ms"]
-        if dur > 0 and plato_activo == "A":
-            _pintar_onda_automix("A", min(1.0, pos / dur))
-            restante_s = max(0, (dur - pos) // 1000)
+        dur_efectiva = deck_a_info.get("outro_ms") or deck_a_info["dur_ms"]
+        if dur_efectiva > 0 and plato_activo == "A":
+            _pintar_onda_automix("A", min(1.0, pos / max(1, deck_a_info["dur_ms"] or dur_efectiva)))
+            restante_s = max(0, (dur_efectiva - pos) // 1000)
             if not autodj_en_transicion:
                 lbl_automix_meta.value = f"{int(round(deck_a_info['bpm']))} BPM • Restante -{restante_s}s"
             if autodj_activo and not autodj_en_transicion:
-                if restante_s <= autodj_crossfade_seg and dur > (autodj_crossfade_seg * 1000 + 3000):
+                if restante_s <= autodj_crossfade_seg and dur_efectiva > (autodj_crossfade_seg * 1000 + 3000):
                     page.run_task(_ejecutar_transicion_autodj, "A", "B")
+
         if not app_en_segundo_plano and tabs.selected_index == 7:
             page.update()
 
@@ -4450,15 +4450,16 @@ def main(page: ft.Page):
         pos = max(0, e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0))
         deck_b_info["pos_ms"] = pos
         deck_b_info["pos_ts"] = time.monotonic()
-        dur = deck_b_info["dur_ms"]
-        if dur > 0 and plato_activo == "B":
-            _pintar_onda_automix("B", min(1.0, pos / dur))
-            restante_s = max(0, (dur - pos) // 1000)
+        dur_efectiva = deck_b_info.get("outro_ms") or deck_b_info["dur_ms"]
+        if dur_efectiva > 0 and plato_activo == "B":
+            _pintar_onda_automix("B", min(1.0, pos / max(1, deck_b_info["dur_ms"] or dur_efectiva)))
+            restante_s = max(0, (dur_efectiva - pos) // 1000)
             if not autodj_en_transicion:
                 lbl_automix_meta.value = f"{int(round(deck_b_info['bpm']))} BPM • Restante -{restante_s}s"
             if autodj_activo and not autodj_en_transicion:
-                if restante_s <= autodj_crossfade_seg and dur > (autodj_crossfade_seg * 1000 + 3000):
+                if restante_s <= autodj_crossfade_seg and dur_efectiva > (autodj_crossfade_seg * 1000 + 3000):
                     page.run_task(_ejecutar_transicion_autodj, "B", "A")
+
         if not app_en_segundo_plano and tabs.selected_index == 7:
             page.update()
 
@@ -4557,8 +4558,11 @@ def main(page: ft.Page):
 
     async def _cargar_pista_en_plato(plato, ruta_local, bpm_objetivo=None):
         titulo = os.path.splitext(os.path.basename(ruta_local))[0]
-        bpm_pista, offset_ms, wf, cue_in_ms = await asyncio.to_thread(_analizar_beatgrid_pista, ruta_local)
+        bpm_pista, offset_ms, wf, cue_in_ms, outro_ms = await asyncio.to_thread(_analizar_beatgrid_pista, ruta_local)
         dur_respaldo_ms = await asyncio.to_thread(_obtener_duracion_archivo_ms, ruta_local)
+        if dur_respaldo_ms <= 0 and outro_ms > 0:
+            dur_respaldo_ms = outro_ms
+
 
         rate = 1.0
         if autodj_sync_bpm and bpm_objetivo and bpm_pista > 0:
@@ -4577,7 +4581,7 @@ def main(page: ft.Page):
 
         info_dest.update({
             "ruta": ruta_local, "titulo": titulo, "bpm": bpm_efectivo,
-            "bpm_base": bpm_pista, "offset_ms": offset_ms, "cue_in_ms": cue_in_ms,
+            "bpm_base": bpm_pista, "offset_ms": offset_ms, "cue_in_ms": cue_in_ms, "outro_ms": outro_ms,
             "pos_ms": 0, "dur_ms": dur_respaldo_ms, "waveform": wf, "pos_ts": 0.0, "rate": rate,
             "sonando": False,
         })
@@ -4887,6 +4891,40 @@ def main(page: ft.Page):
         nonlocal autodj_sync_bpm
         autodj_sync_bpm = bool(e.control.value)
         page.update()
+        
+    async def ordenar_cola_dj_por_bpm(e=None):
+        nonlocal cola_autodj, indice_autodj
+        if len(cola_autodj) < 2:
+            return
+        lbl_automix_meta.value = "Analizando tempos de la lista..."
+        page.update()
+
+        ruta_sonando = cola_autodj[indice_autodj] if 0 <= indice_autodj < len(cola_autodj) else None
+        pares = []
+        for r in cola_autodj:
+            bpm_r, _, _, _, _ = await asyncio.to_thread(_analizar_beatgrid_pista, r)
+            pares.append((bpm_r, r))
+
+        pares.sort(key=lambda x: x[0])
+        cola_autodj = [r for _, r in pares]
+        if ruta_sonando and ruta_sonando in cola_autodj:
+            indice_autodj = cola_autodj.index(ruta_sonando)
+
+        _actualizar_cabecera_automix()
+        _actualizar_cola_dj_ui()
+        lbl_automix_meta.value = "Cola ordenada por BPM para mezcla fluida"
+        page.update()
+        if autodj_activo:
+            page.run_task(_precargar_siguiente_plato, plato_activo)
+
+    btn_ordenar_bpm = ft.IconButton(
+        icon=ft.Icons.SORT_ROUNDED,
+        bgcolor=ft.Colors.GREY_800,
+        icon_color=ft.Colors.CYAN_300,
+        tooltip="Ordenar cola por BPM",
+        on_click=lambda e: page.run_task(ordenar_cola_dj_por_bpm, e),
+    )
+
 
     btn_toggle_autodj = ft.Button(
         "Activar AutoMix",
@@ -4947,7 +4985,7 @@ def main(page: ft.Page):
                             gesture_onda_automix,
                             ft.Row(
                                 spacing=8,
-                                controls=[btn_toggle_autodj, btn_mezclar_ahora],
+                                controls=[btn_toggle_autodj, btn_mezclar_ahora, btn_ordenar_bpm],
                             ),
                         ],
                     ),
@@ -5053,6 +5091,8 @@ def main(page: ft.Page):
         ruta_img = None
         if 0 <= indice_actual < len(canciones_locales):
             ruta_img = obtener_caratula(canciones_locales[indice_actual])
+        elif caratula_stream_actual and os.path.isfile(caratula_stream_actual):
+            ruta_img = caratula_stream_actual
 
         if ruta_img and os.path.isfile(ruta_img):
             img_caratula_coche.src = ruta_img
@@ -5061,6 +5101,12 @@ def main(page: ft.Page):
         else:
             img_caratula_coche.visible = False
             icono_caratula_coche.visible = True
+            icono_caratula_coche.content = ft.Icon(
+                ft.Icons.RADIO_ROUNDED if lbl_tiempo.value == "EN DIRECTO" else ft.Icons.ALBUM_ROUNDED,
+                size=110,
+                color=ft.Colors.RED_400 if lbl_tiempo.value == "EN DIRECTO" else ft.Colors.AMBER_300,
+            )
+
 
     vista_coche = ft.Container(
         padding=ft.Padding.symmetric(horizontal=20, vertical=12),
