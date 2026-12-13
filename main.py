@@ -80,11 +80,12 @@ def main(page: ft.Page):
         ultimo_clic_notif = ahora
 
         if e.action_id == "prev":
-            page.run_task(anterior_cancion, None)
+            await anterior_cancion(None)
         elif e.action_id == "play_pause":
-            page.run_task(toggle_play_pause, None)
+            await toggle_play_pause(None)
         elif e.action_id == "next":
-            page.run_task(siguiente_cancion, None)
+            await siguiente_cancion(None)
+
 
 
     notificaciones = ftn.Notifications(on_action=manejar_accion_notificacion)
@@ -153,24 +154,25 @@ def main(page: ft.Page):
                             id="prev",
                             title="Anterior",
                             cancel_notification=False,
-                            foreground=True,
+                            foreground=False,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="play_pause",
                             title="Pausar" if reproduciendo else "Reproducir",
                             cancel_notification=False,
-                            foreground=True,
+                            foreground=False,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="next",
                             title="Siguiente",
                             cancel_notification=False,
-                            foreground=True,
+                            foreground=False,
                             require_authentication=False,
                         ),
                     ],
+
 
                     options=ftn.NotificationOptions(android=android_opts),
                 ),
@@ -299,7 +301,7 @@ def main(page: ft.Page):
                 page.run_task(guardar_estado_reproduccion, pos_ms)
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
-            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 1.0:
+            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 5.0:
                 ultima_notif_progreso = ahora
                 page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
             if tabs.selected_index == 8:
@@ -513,16 +515,19 @@ def main(page: ft.Page):
                     ignorar_estados_hasta = time.monotonic() + 0.6
 
     async def toggle_play_pause(e):
-        nonlocal esta_reproduciendo
+        nonlocal esta_reproduciendo, pausado_por_usuario
         if not modo_video_yt and (indice_actual < 0 or indice_actual >= len(canciones_locales)):
             if canciones_locales:
+                pausado_por_usuario = False
                 await reproducir_indice(0)
             return
         if video_player:
             if esta_reproduciendo:
+                pausado_por_usuario = True
                 await video_player.pause()
                 esta_reproduciendo = False
             else:
+                pausado_por_usuario = False
                 await video_player.play()
                 esta_reproduciendo = True
             btn_play_pause.icon = ft.Icons.PAUSE if esta_reproduciendo else ft.Icons.PLAY_ARROW
@@ -532,10 +537,11 @@ def main(page: ft.Page):
             await actualizar_notificacion_bloqueo()
         else:
             if esta_reproduciendo:
+                pausado_por_usuario = True
                 await audio_player.pause()
             else:
+                pausado_por_usuario = False
                 await audio_player.play()
-
 
 
     btn_repetir = ft.IconButton(
@@ -1365,7 +1371,7 @@ def main(page: ft.Page):
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
             nonlocal ultima_notif_progreso
-            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 1.0:
+            if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 5.0:
                 ultima_notif_progreso = ahora
                 page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
             if tabs.selected_index == 8:
@@ -1670,12 +1676,11 @@ def main(page: ft.Page):
             page.update()
 
 
-
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
         nonlocal app_en_segundo_plano
         if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE):
             app_en_segundo_plano = True
-            if video_player and esta_reproduciendo:
+            if video_player and esta_reproduciendo and not pausado_por_usuario:
                 await asyncio.sleep(0.2)
                 try:
                     await video_player.play()
@@ -1687,6 +1692,7 @@ def main(page: ft.Page):
                 page.update()
             except Exception:
                 pass
+
 
 
     page.on_app_lifecycle_state_change = on_lifecycle_change
@@ -4198,6 +4204,23 @@ def main(page: ft.Page):
             except Exception:
                 pass
 
+        if muestras_pcm is None and ruta_archivo.lower().endswith(".wav"):
+            try:
+                import wave, struct
+                with wave.open(ruta_archivo, "rb") as w:
+                    n_ch = w.getnchannels()
+                    sw = w.getsampwidth()
+                    fr = w.getframerate()
+                    raw = w.readframes(min(w.getnframes(), fr * 60))
+                if sw == 2 and fr > 0:
+                    total_s = len(raw) // 2
+                    vals = struct.unpack(f"<{total_s}h", raw)
+                    paso = max(1, (fr // sr) * n_ch)
+                    muestras_pcm = vals[::paso]
+            except Exception:
+                pass
+
+
         if muestras_pcm and len(muestras_pcm) > sr * 10:
             num_barras = 48
             bloque_wf = max(1, len(muestras_pcm) // num_barras)
@@ -4480,8 +4503,25 @@ def main(page: ft.Page):
     def _ruta_para_reproductor_dj(ruta_local):
         if os.path.exists("/storage/emulated/0"):
             return ruta_local
-        rel = os.path.relpath(ruta_local, raiz_assets).replace("\\", "/")
-        return f"/{rel}"
+        try:
+            rel = os.path.relpath(ruta_local, raiz_assets).replace("\\", "/")
+            if not rel.startswith(".."):
+                return "/" + urllib.parse.quote(rel) if page.web else f"/{rel}"
+        except ValueError:
+            pass
+
+        # Si la carpeta elegida en Windows/Web está fuera de assets_dir, copiarla a caché web
+        import shutil
+        carpeta_web_dj = os.path.join(raiz_assets, ".dj_web_cache")
+        os.makedirs(carpeta_web_dj, exist_ok=True)
+        nombre_arch = os.path.basename(ruta_local)
+        destino_cache = os.path.join(carpeta_web_dj, nombre_arch)
+        if not os.path.isfile(destino_cache):
+            shutil.copy2(ruta_local, destino_cache)
+        rel_cache = f".dj_web_cache/{nombre_arch}"
+        return "/" + urllib.parse.quote(rel_cache) if page.web else f"/{rel_cache}"
+
+
 
     def _obtener_duracion_archivo_ms(ruta_local):
         try:
@@ -4503,7 +4543,7 @@ def main(page: ft.Page):
         if autodj_sync_bpm and bpm_objetivo and bpm_pista > 0:
             rate = max(0.85, min(1.15, round(bpm_objetivo / bpm_pista, 3)))
 
-        src_deck = _ruta_para_reproductor_dj(ruta_local)
+        src_deck = await asyncio.to_thread(_ruta_para_reproductor_dj, ruta_local)
         bpm_efectivo = round(bpm_pista * rate, 1)
 
         info_dest = deck_a_info if plato == "A" else deck_b_info
@@ -4523,7 +4563,7 @@ def main(page: ft.Page):
         deck_dest.src = src_deck
         deck_dest.playback_rate = rate
         deck_dest.update()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.25)
 
 
     async def _ejecutar_transicion_autodj(desde_plato, hacia_plato):
@@ -4626,11 +4666,19 @@ def main(page: ft.Page):
             autodj_en_transicion = False
 
     async def saltar_a_cancion_automix(ruta_local):
-        nonlocal autodj_activo, cola_autodj, indice_autodj, plato_activo, plato_precargado_manual
-        if autodj_en_transicion:
-            return
+        nonlocal autodj_activo, autodj_en_transicion, cola_autodj, indice_autodj, plato_activo, plato_precargado_manual
+
         if not cola_autodj:
             cola_autodj = [os.path.join(ruta_actual, f) for f in canciones_locales]
+
+        nombre_sel = os.path.splitext(os.path.basename(ruta_local))[0]
+        lbl_automix_meta.value = f"Cargando {nombre_sel}..."
+        page.update()
+
+        # Si había una transición a medias, cancelarla para obedecer el clic del usuario
+        if autodj_en_transicion:
+            autodj_en_transicion = False
+            await asyncio.sleep(0.1)
 
         if not autodj_activo:
             if esta_reproduciendo:
@@ -4651,6 +4699,19 @@ def main(page: ft.Page):
             deck_a_info["sonando"] = True
             deck_a_info["pos_ts"] = time.monotonic()
 
+            if page.web and len(cola_autodj) > 1:
+                try:
+                    sig_idx = (indice_autodj + 1) % len(cola_autodj)
+                    deck_b.volume = 0.0
+                    deck_b.src = await asyncio.to_thread(_ruta_para_reproductor_dj, cola_autodj[sig_idx])
+                    deck_b.update()
+                    await asyncio.sleep(0.05)
+                    await deck_b.play()
+                    await asyncio.sleep(0.05)
+                    await deck_b.pause()
+                except Exception:
+                    pass
+
             _actualizar_cabecera_automix()
             _actualizar_cola_dj_ui()
             lbl_automix_meta.value = f"{int(round(deck_a_info['bpm']))} BPM • AutoMix activo"
@@ -4662,6 +4723,7 @@ def main(page: ft.Page):
         await _cargar_pista_en_plato(destino, ruta_local, bpm_objetivo=bpm_ref)
         plato_precargado_manual = destino
         await _ejecutar_transicion_autodj(plato_activo, destino)
+
 
 
     async def forzar_mezcla_ahora(e=None):
@@ -4758,6 +4820,20 @@ def main(page: ft.Page):
         await asyncio.sleep(0.08)
         await deck_a.play()
         deck_a_info["sonando"] = True
+
+        # Desbloquear el motor de audio del Plato B en navegadores (--web) aprovechando el clic del usuario
+        if page.web and len(cola_autodj) > 1:
+            try:
+                deck_b.volume = 0.0
+                deck_b.src = _ruta_para_reproductor_dj(cola_autodj[1])
+                deck_b.update()
+                await asyncio.sleep(0.05)
+                await deck_b.play()
+                await asyncio.sleep(0.05)
+                await deck_b.pause()
+            except Exception:
+                pass
+
 
         _actualizar_cabecera_automix()
         _actualizar_cola_dj_ui()
