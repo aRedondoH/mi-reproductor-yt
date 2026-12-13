@@ -35,6 +35,10 @@ path = "."
 "android.permission.MANAGE_EXTERNAL_STORAGE" = true
 "android.permission.VIBRATE" = true
 "android.permission.RECEIVE_BOOT_COMPLETED" = true
+"android.permission.BLUETOOTH" = true
+"android.permission.BLUETOOTH_CONNECT" = true
+"android.permission.MODIFY_AUDIO_SETTINGS" = true
+
 
 
 

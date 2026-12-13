@@ -138,9 +138,9 @@ def main(page: ft.Page):
             category=ftn.AndroidCategory.TRANSPORT,
             visibility=ftn.AndroidVisibility.PUBLIC,
             priority=ftn.AndroidPriority.MAX,
-            show_when=False,
             **extra_opts,
         )
+
 
         try:
             await asyncio.wait_for(
@@ -151,21 +151,21 @@ def main(page: ft.Page):
                     actions=[
                         ftn.NotificationAction(
                             id="prev",
-                            title="◀◀",
+                            title="Anterior",
                             cancel_notification=False,
                             foreground=False,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="play_pause",
-                            title=texto_boton,
+                            title="Pausar" if reproduciendo else "Reproducir",
                             cancel_notification=False,
                             foreground=False,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="next",
-                            title="▶▶",
+                            title="Siguiente",
                             cancel_notification=False,
                             foreground=False,
                             require_authentication=False,
@@ -173,10 +173,11 @@ def main(page: ft.Page):
                     ],
                     options=ftn.NotificationOptions(android=android_opts),
                 ),
-                timeout=1.0,
+                timeout=5.0,
             )
         except Exception:
             pass
+
 
 
 
@@ -228,9 +229,14 @@ def main(page: ft.Page):
 
 
     def establecer_carpeta(nueva_ruta):
-        nonlocal ruta_actual
+        nonlocal ruta_actual, indice_actual, playlist_local_cargada
         if os.path.isdir(nueva_ruta):
             ruta_actual = nueva_ruta
+            indice_actual = -1
+            playlist_local_cargada = False
+            if video_player:
+                video_player.playlist = []
+                video_player.update()
             lbl_ruta_actual.value = formatear_ruta_corta(ruta_actual)
             page.run_task(prefs.set, "ultima_carpeta", nueva_ruta)
             cola_autodj.clear()
@@ -239,6 +245,7 @@ def main(page: ft.Page):
         else:
             status_text.value = "No se pudo acceder a la carpeta."
         page.update()
+
 
 
 
@@ -277,11 +284,11 @@ def main(page: ft.Page):
         return f"{s // 60:02d}:{s % 60:02d}"
 
     async def on_position_changed(e: fta.AudioPositionChangeEvent):
-        nonlocal ultimo_guardado_pos
+        nonlocal ultimo_guardado_pos, ultima_notif_progreso
         if lbl_tiempo.value == "EN DIRECTO":
             return
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
-        pos_ms = max(0, pos_ms)  # <--- CAMBIO: Evita valores negativos
+        pos_ms = max(0, pos_ms)
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
@@ -289,12 +296,14 @@ def main(page: ft.Page):
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
                 ultimo_guardado_pos = ahora
                 page.run_task(guardar_estado_reproduccion, pos_ms)
-            nonlocal ultima_notif_progreso
+            if panel_lyrics_abierto and lineas_lrc_actuales:
+                actualizar_resaltado_lyrics(pos_ms)
             if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 1.0:
                 ultima_notif_progreso = ahora
                 page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
             if not app_en_segundo_plano:
                 page.update()
+
 
 
     
@@ -370,138 +379,7 @@ def main(page: ft.Page):
     modo_video_yt = False
     playlist_local_cargada = False
 
-    async def reproducir_indice(indice):
-        nonlocal indice_actual, esta_reproduciendo, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual
-
-        if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
-            return
-
-        token_reproduccion += 1
-        mi_token = token_reproduccion
-        anterior_idx = indice_actual
-        indice_actual = indice
-        nonlocal url_stream_actual
-        url_stream_actual = None
-        titulo_stream_actual = None
-
-        nombre = canciones_locales[indice_actual]
-        lbl_cancion_actual.value = os.path.splitext(nombre)[0]
-        slider_progreso.value = 0
-        slider_progreso.max = 100
-
-        if panel_lyrics_abierto:
-            cargar_lyrics_cancion_actual()
-            
-        if panel_cola_abierto:
-            actualizar_lista_cola_ui()
-         
-        if panel_caratula_abierto:
-            actualizar_panel_caratula()
-
-
-
-        if not app_en_segundo_plano:
-            for pos in (anterior_idx, indice_actual):
-                if 0 <= pos < len(lista_canciones_ui.controls):
-                    tile = lista_canciones_ui.controls[pos]
-                    if isinstance(tile.title, ft.Text):
-                        tile.title.weight = ft.FontWeight.BOLD if pos == indice_actual else None
-            page.update()
-
-        await asyncio.sleep(0.22)
-        if mi_token != token_reproduccion:
-            return
-
-        async with reproduccion_lock:
-            if mi_token != token_reproduccion:
-                return
-
-            nonlocal playlist_local_cargada
-            cambiando_pista = True
-            ignorar_estados_hasta = time.monotonic() + 1.2
-            ruta_completa = os.path.join(ruta_actual, nombre) if os.path.exists("/storage/emulated/0") else f"/{nombre}"
-
-            if os.path.exists("/storage/emulated/0"):
-                ruta_completa = os.path.join(ruta_actual, nombre)
-            else:
-                rel = os.path.relpath(os.path.join(ruta_actual, nombre), raiz_assets).replace("\\", "/")
-                ruta_completa = f"/{rel}"
-
-            try:
-                if video_player:
-                    configurar_modo_visual_video(False)
-                    if not playlist_local_cargada:
-                        video_player.playlist = [
-                            ftv.VideoMedia(resource=os.path.join(ruta_actual, f))
-                            for f in canciones_locales
-                        ]
-                        playlist_local_cargada = True
-                        video_player.update()
-                        await asyncio.sleep(0.1)
-
-                    await video_player.jump_to(indice_actual)
-                    await video_player.play()
-                    if pitch_porcentaje != 0.0:
-                        _aplicar_pitch_al_motor()
-                    esta_reproduciendo = True
-                    btn_play_pause.icon = ft.Icons.PAUSE
-                    if not app_en_segundo_plano:
-                        page.update()
-                else:
-                    audio_player.src = ruta_completa
-                    audio_player.update()
-                    await asyncio.sleep(0.05)
-                    if mi_token != token_reproduccion:
-                        return
-                    try:
-                        await asyncio.wait_for(audio_player.play(), timeout=5.0)
-                        if pitch_porcentaje != 0.0:
-                            _aplicar_pitch_al_motor()
-                        esta_reproduciendo = True
-                        btn_play_pause.icon = ft.Icons.PAUSE
-                    except Exception:
-                        esta_reproduciendo = False
-                        btn_play_pause.icon = ft.Icons.PLAY_ARROW
-                    if not app_en_segundo_plano:
-                        page.update()
-
-
-
-                registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
-                await actualizar_notificacion_bloqueo()
-            finally:
-                await asyncio.sleep(0.25)
-                if mi_token == token_reproduccion:
-                    cambiando_pista = False
-                    ignorar_estados_hasta = time.monotonic() + 0.5
-
-
-
-
-
-
-    async def toggle_play_pause(e):
-        nonlocal esta_reproduciendo
-        if not modo_video_yt and (indice_actual < 0 or indice_actual >= len(canciones_locales)):
-            if canciones_locales:
-                await reproducir_indice(0)
-            return
-        if video_player:
-            if esta_reproduciendo:
-                await video_player.pause()
-                esta_reproduciendo = False
-            else:
-                await video_player.play()
-                esta_reproduciendo = True
-            btn_play_pause.icon = ft.Icons.PAUSE if esta_reproduciendo else ft.Icons.PLAY_ARROW
-            if not app_en_segundo_plano:
-                page.update()
-            await actualizar_notificacion_bloqueo()
-        else:
-            if esta_reproduciendo:
-                await audio_player.pause()
-            else:
-                await audio_player.play()
+  
 
     modo_aleatorio = False
     modo_repetir = "all"  # Opciones: "all" (lista), "one" (una), "none" (no repetir)
@@ -529,6 +407,106 @@ def main(page: ft.Page):
         page.update()
 
     
+    async def reproducir_indice(indice):
+        nonlocal indice_actual, esta_reproduciendo, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt
+
+        if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
+            return
+
+        token_reproduccion += 1
+        mi_token = token_reproduccion
+        indice_actual = indice
+        url_stream_actual = None
+        titulo_stream_actual = None
+
+        nombre = canciones_locales[indice_actual]
+        lbl_cancion_actual.value = os.path.splitext(nombre)[0]
+        slider_progreso.value = 0
+        slider_progreso.max = 100
+
+        if panel_lyrics_abierto:
+            cargar_lyrics_cancion_actual()
+        if panel_cola_abierto:
+            actualizar_lista_cola_ui()
+        if panel_caratula_abierto:
+            actualizar_panel_caratula()
+
+        if not app_en_segundo_plano:
+            actualizar_lista_ui()
+
+        await asyncio.sleep(0.15)
+        if mi_token != token_reproduccion:
+            return
+
+        async with reproduccion_lock:
+            if mi_token != token_reproduccion:
+                return
+
+            cambiando_pista = True
+            ignorar_estados_hasta = time.monotonic() + 1.2
+
+            if os.path.exists("/storage/emulated/0"):
+                ruta_completa = os.path.join(ruta_actual, nombre)
+            else:
+                rel = os.path.relpath(os.path.join(ruta_actual, nombre), raiz_assets).replace("\\", "/")
+                ruta_completa = f"/{rel}"
+
+            try:
+                if video_player and modo_video_yt:
+                    try:
+                        await video_player.pause()
+                    except Exception:
+                        pass
+                    configurar_modo_visual_video(False)
+                modo_video_yt = False
+
+                audio_player.src = ruta_completa
+                audio_player.update()
+                await asyncio.sleep(0.05)
+                if mi_token != token_reproduccion:
+                    return
+                try:
+                    await asyncio.wait_for(audio_player.play(), timeout=5.0)
+                    if pitch_porcentaje != 0.0:
+                        _aplicar_pitch_al_motor()
+                    esta_reproduciendo = True
+                    btn_play_pause.icon = ft.Icons.PAUSE
+                except Exception:
+                    esta_reproduciendo = False
+                    btn_play_pause.icon = ft.Icons.PLAY_ARROW
+                if not app_en_segundo_plano:
+                    page.update()
+
+                registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
+                await actualizar_notificacion_bloqueo()
+            finally:
+                await asyncio.sleep(0.25)
+                if mi_token == token_reproduccion:
+                    cambiando_pista = False
+                    ignorar_estados_hasta = time.monotonic() + 0.5
+
+    async def toggle_play_pause(e):
+        nonlocal esta_reproduciendo
+        if not modo_video_yt and (indice_actual < 0 or indice_actual >= len(canciones_locales)):
+            if canciones_locales:
+                await reproducir_indice(0)
+            return
+        if video_player and modo_video_yt:
+            if esta_reproduciendo:
+                await video_player.pause()
+                esta_reproduciendo = False
+            else:
+                await video_player.play()
+                esta_reproduciendo = True
+            btn_play_pause.icon = ft.Icons.PAUSE if esta_reproduciendo else ft.Icons.PLAY_ARROW
+            if not app_en_segundo_plano:
+                page.update()
+            await actualizar_notificacion_bloqueo()
+        else:
+            if esta_reproduciendo:
+                await audio_player.pause()
+            else:
+                await audio_player.play()
 
 
     btn_repetir = ft.IconButton(
@@ -605,10 +583,11 @@ def main(page: ft.Page):
         ms_destino = int(e.control.value)
         destino = ft.Duration(milliseconds=ms_destino)
         page.run_task(guardar_estado_reproduccion, ms_destino)
-        if video_player:
+        if video_player and modo_video_yt:
             await video_player.seek(destino)
         else:
             await audio_player.seek(destino)
+
 
 
 
@@ -890,10 +869,6 @@ def main(page: ft.Page):
 
  
 
-
-
-
-    
     def actualizar_lista_ui():
         lista_canciones_ui.controls.clear()
         for i, archivo in enumerate(canciones_locales):
@@ -906,13 +881,13 @@ def main(page: ft.Page):
             if ruta_caratula:
                 img = ft.Image(
                     src=ruta_caratula,
-                    width=42,
-                    height=42,
+                    width=44,
+                    height=44,
                     fit=ft.BoxFit.COVER,
                 )
                 miniatura = ft.Container(
-                    width=42,
-                    height=42,
+                    width=44,
+                    height=44,
                     border_radius=6,
                     clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
                     content=ft.Stack(
@@ -921,40 +896,50 @@ def main(page: ft.Page):
                             ft.Container(
                                 bgcolor=ft.Colors.BLACK_54,
                                 alignment=ft.Alignment.CENTER,
-                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=20, color=ft.Colors.WHITE),
+                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=22, color=ft.Colors.AMBER_300),
                             ),
                         ]
                     ) if es_actual else img,
                 )
             else:
                 miniatura = ft.Container(
-                    width=42,
-                    height=42,
+                    width=44,
+                    height=44,
                     border_radius=6,
-                    bgcolor=ft.Colors.GREY_800,
+                    bgcolor=ft.Colors.AMBER_400 if es_actual else ft.Colors.GREY_800,
                     alignment=ft.Alignment.CENTER,
                     content=ft.Icon(
                         ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
-                        size=20,
+                        size=22,
+                        color=ft.Colors.BLACK if es_actual else ft.Colors.WHITE,
                     ),
                 )
 
-            lista_canciones_ui.controls.append(
-                ft.ListTile(
+            fila_cancion = ft.Container(
+                bgcolor=ft.Colors.with_opacity(0.22, ft.Colors.AMBER_400) if es_actual else ft.Colors.TRANSPARENT,
+                border=ft.Border.all(1.5, ft.Colors.AMBER_400) if es_actual else None,
+                border_radius=8,
+                padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                content=ft.ListTile(
                     dense=True,
-                    content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
+                    content_padding=ft.Padding.all(0),
                     leading=miniatura,
                     title=ft.Text(
                         os.path.splitext(archivo)[0],
-                        size=12,
+                        size=13 if es_actual else 12,
                         weight=ft.FontWeight.BOLD if es_actual else None,
+                        color=ft.Colors.AMBER_300 if es_actual else ft.Colors.WHITE,
                         max_lines=1,
                         overflow=ft.TextOverflow.ELLIPSIS,
                     ),
+                    subtitle=ft.Text("▶ Reproduciendo ahora", size=10, color=ft.Colors.AMBER_200) if es_actual else None,
                     on_click=lambda e, idx=i: page.run_task(reproducir_indice, idx),
-                )
+                ),
             )
+            lista_canciones_ui.controls.append(fila_cancion)
         page.update()
+
+
 
     
            
@@ -5863,7 +5848,7 @@ def main(page: ft.Page):
     def _aplicar_pitch_al_motor():
         factor = round(1.0 + (pitch_porcentaje / 100.0), 3)
         try:
-            if video_player:
+            if video_player and modo_video_yt:
                 video_player.playback_rate = factor
                 if hasattr(video_player, "pitch"):
                     video_player.pitch = factor
@@ -5875,6 +5860,7 @@ def main(page: ft.Page):
                 audio_player.update()
         except Exception:
             pass
+
 
     def on_pitch_change(e):
         nonlocal pitch_porcentaje
@@ -6168,7 +6154,6 @@ def main(page: ft.Page):
             page.run_task(cargar_playlists_spotify)
 
 
-        # Restaurar última canción y posición guardada (solo en nativo/móvil para evitar bloqueo de autoplay web)
         ultima_cancion = await prefs.get("ultima_cancion")
         ultima_pos = await prefs.get("ultima_posicion_ms")
         if ultima_cancion and ultima_cancion in canciones_locales and not page.web:
@@ -6177,11 +6162,8 @@ def main(page: ft.Page):
             await reproducir_indice(idx_restaurar)
             await asyncio.sleep(0.3)
             if pos_ms > 0:
-                destino = ft.Duration(milliseconds=pos_ms)
-                if video_player:
-                    await video_player.seek(destino)
-                else:
-                    await audio_player.seek(destino)
+                await audio_player.seek(ft.Duration(milliseconds=pos_ms))
+
 
 
 
