@@ -153,24 +153,25 @@ def main(page: ft.Page):
                             id="prev",
                             title="Anterior",
                             cancel_notification=False,
-                            foreground=False,
+                            foreground=True,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="play_pause",
                             title="Pausar" if reproduciendo else "Reproducir",
                             cancel_notification=False,
-                            foreground=False,
+                            foreground=True,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="next",
                             title="Siguiente",
                             cancel_notification=False,
-                            foreground=False,
+                            foreground=True,
                             require_authentication=False,
                         ),
                     ],
+
                     options=ftn.NotificationOptions(android=android_opts),
                 ),
                 timeout=5.0,
@@ -499,6 +500,9 @@ def main(page: ft.Page):
 
                 if not app_en_segundo_plano:
                     page.update()
+                elif video_player:
+                    video_player.update()
+
 
                 registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
                 await actualizar_notificacion_bloqueo()
@@ -4285,16 +4289,45 @@ def main(page: ft.Page):
 
         offset_e = info_e.get("offset_ms", 0)
         if pos_e_real < 2000 and info_e["dur_ms"] > 35000:
-            pos_e_real = 15000
+            pos_e_real = max(offset_e, info_e.get("cue_in_ms", 8000))
 
         num_golpe = max(0, round((pos_e_real - offset_e) / beat_ms_e))
-        destino_ms = int(offset_e + (num_golpe * beat_ms_e) + fase_e_obj + (60.0 * rate_e))
+        destino_ms = int(offset_e + (num_golpe * beat_ms_e) + fase_e_obj + (110.0 * rate_e))
         if info_e["dur_ms"] > 0:
             destino_ms = max(0, min(info_e["dur_ms"] - 1000, destino_ms))
 
         await deck_e.seek(ft.Duration(milliseconds=destino_ms))
         info_e["pos_ms"] = destino_ms
         info_e["pos_ts"] = time.monotonic()
+
+        # Ajuste fino de fase (Pitch Bend ±4%) para absorber la latencia de Android
+        for _ in range(10):
+            await asyncio.sleep(0.15)
+            if not info_m["sonando"] or not info_e["sonando"]:
+                break
+            t_now = time.monotonic()
+            pm = info_m["pos_ms"] + (t_now - info_m.get("pos_ts", t_now)) * 1000.0 * rate_m
+            pe = info_e["pos_ms"] + (t_now - info_e.get("pos_ts", t_now)) * 1000.0 * rate_e
+
+            fm = ((pm - info_m.get("offset_ms", 0)) % beat_ms_m) / beat_ms_m
+            fe = ((pe - info_e.get("offset_ms", 0)) % beat_ms_e) / beat_ms_e
+
+            error_golpe = fm - fe
+            if error_golpe > 0.5:
+                error_golpe -= 1.0
+            elif error_golpe < -0.5:
+                error_golpe += 1.0
+
+            if abs(error_golpe) < 0.02:  # Menos de 10 ms de diferencia: clavado
+                break
+
+            bend = 1.045 if error_golpe > 0 else 0.955
+            deck_e.playback_rate = round(rate_e * bend, 3)
+            deck_e.update()
+
+        deck_e.playback_rate = rate_e
+        deck_e.update()
+
 
     lbl_automix_sonando = ft.Text("Ninguna pista en mezcla", size=15, weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
     lbl_automix_siguiente = ft.Text("Siguiente: --", size=12, color=ft.Colors.GREEN_300, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
@@ -4476,17 +4509,22 @@ def main(page: ft.Page):
         info_dest = deck_a_info if plato == "A" else deck_b_info
         deck_dest = deck_a if plato == "A" else deck_b
 
+        try:
+            await deck_dest.pause()
+        except Exception:
+            pass
+
         info_dest.update({
             "ruta": ruta_local, "titulo": titulo, "bpm": bpm_efectivo,
             "bpm_base": bpm_pista, "offset_ms": offset_ms, "cue_in_ms": cue_in_ms,
-            "pos_ms": 0, "dur_ms": dur_respaldo_ms, "waveform": wf, "pos_ts": 0.0, "rate": rate
+            "pos_ms": 0, "dur_ms": dur_respaldo_ms, "waveform": wf, "pos_ts": 0.0, "rate": rate,
+            "sonando": False,
         })
-        deck_dest.src = ""
-        deck_dest.update()
-        await asyncio.sleep(0.05)
         deck_dest.src = src_deck
         deck_dest.playback_rate = rate
         deck_dest.update()
+        await asyncio.sleep(0.15)
+
 
     async def _ejecutar_transicion_autodj(desde_plato, hacia_plato):
         nonlocal autodj_en_transicion, plato_activo, indice_autodj, plato_precargado_manual
@@ -4588,22 +4626,35 @@ def main(page: ft.Page):
             autodj_en_transicion = False
 
     async def saltar_a_cancion_automix(ruta_local):
-        nonlocal autodj_activo, cola_autodj, indice_autodj, plato_precargado_manual
+        nonlocal autodj_activo, cola_autodj, indice_autodj, plato_activo, plato_precargado_manual
         if autodj_en_transicion:
             return
         if not cola_autodj:
             cola_autodj = [os.path.join(ruta_actual, f) for f in canciones_locales]
 
         if not autodj_activo:
-            await iniciar_detener_autodj(None)
-            if ruta_local in cola_autodj:
-                indice_autodj = cola_autodj.index(ruta_local)
-                await _cargar_pista_en_plato("A", ruta_local)
-                await deck_a.play()
-                deck_a_info["sonando"] = True
-                _actualizar_cabecera_automix()
-                _actualizar_cola_dj_ui()
-                page.update()
+            if esta_reproduciendo:
+                await toggle_play_pause(None)
+            indice_autodj = cola_autodj.index(ruta_local) if ruta_local in cola_autodj else 0
+            plato_activo = "A"
+            plato_precargado_manual = None
+            autodj_activo = True
+
+            btn_toggle_autodj.content = "Detener AutoMix"
+            btn_toggle_autodj.icon = ft.Icons.STOP_ROUNDED
+            btn_toggle_autodj.bgcolor = ft.Colors.RED_700
+
+            slider_crossfader.value = 0.0
+            _aplicar_volumen_crossfader(0.0)
+            await _cargar_pista_en_plato("A", cola_autodj[indice_autodj])
+            await deck_a.play()
+            deck_a_info["sonando"] = True
+            deck_a_info["pos_ts"] = time.monotonic()
+
+            _actualizar_cabecera_automix()
+            _actualizar_cola_dj_ui()
+            lbl_automix_meta.value = f"{int(round(deck_a_info['bpm']))} BPM • AutoMix activo"
+            page.update()
             return
 
         destino = "B" if plato_activo == "A" else "A"
@@ -4611,6 +4662,7 @@ def main(page: ft.Page):
         await _cargar_pista_en_plato(destino, ruta_local, bpm_objetivo=bpm_ref)
         plato_precargado_manual = destino
         await _ejecutar_transicion_autodj(plato_activo, destino)
+
 
     async def forzar_mezcla_ahora(e=None):
         if autodj_en_transicion:
