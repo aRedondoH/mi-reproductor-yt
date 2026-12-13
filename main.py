@@ -268,11 +268,12 @@ def main(page: ft.Page):
     page.services.append(file_picker) if hasattr(page, "services") else page.overlay.append(file_picker)
 
 
-
     canciones_locales = []
     indice_actual = -1
     esta_reproduciendo = False
+    pausado_por_usuario = False
     arrastrando_slider = False
+
 
     lbl_cancion_actual = ft.Text("Ninguna canción", weight=ft.FontWeight.BOLD, size=14, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
     lbl_tiempo = ft.Text("00:00 / 00:00", size=12)
