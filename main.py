@@ -301,6 +301,10 @@ def main(page: ft.Page):
             if esta_reproduciendo and (ahora - ultima_notif_progreso) >= 1.0:
                 ultima_notif_progreso = ahora
                 page.run_task(actualizar_notificacion_bloqueo, progreso_ms=pos_ms, duracion_ms=slider_progreso.max)
+            if tabs.selected_index == 8:
+                slider_progreso_coche.max = slider_progreso.max
+                slider_progreso_coche.value = slider_progreso.value
+                lbl_tiempo_coche.value = lbl_tiempo.value
             if not app_en_segundo_plano:
                 page.update()
 
@@ -329,6 +333,7 @@ def main(page: ft.Page):
         elif e.state == fta.AudioState.PLAYING:
             esta_reproduciendo = True
             btn_play_pause.icon = ft.Icons.PAUSE
+            btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
             if not app_en_segundo_plano:
                 page.update()
             page.run_task(actualizar_notificacion_bloqueo)
@@ -337,10 +342,12 @@ def main(page: ft.Page):
                 return
             esta_reproduciendo = False
             btn_play_pause.icon = ft.Icons.PLAY_ARROW
+            btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             page.run_task(guardar_estado_reproduccion, slider_progreso.value)
             if not app_en_segundo_plano:
                 page.update()
             page.run_task(actualizar_notificacion_bloqueo)
+
 
 
 
@@ -430,6 +437,9 @@ def main(page: ft.Page):
             actualizar_lista_cola_ui()
         if panel_caratula_abierto:
             actualizar_panel_caratula()
+        if tabs.selected_index == 8:
+            actualizar_vista_coche()
+
 
         if not app_en_segundo_plano:
             actualizar_lista_ui()
@@ -1640,6 +1650,9 @@ def main(page: ft.Page):
             actualizar_lista_cola_ui()
         if panel_caratula_abierto:
             actualizar_panel_caratula()
+        if tabs.selected_index == 8:
+            actualizar_vista_coche()
+
 
 
         page.update()
@@ -5444,6 +5457,116 @@ def main(page: ft.Page):
     )
     # ================= FIN MODO AUTODJ =================
 
+    # ================= MODO COCHE =================
+    img_caratula_coche = ft.Image(
+        src="",
+        width=230,
+        height=230,
+        fit=ft.BoxFit.COVER,
+        border_radius=20,
+        visible=False,
+    )
+    icono_caratula_coche = ft.Container(
+        width=230,
+        height=230,
+        border_radius=20,
+        bgcolor=ft.Colors.GREY_800,
+        alignment=ft.Alignment.CENTER,
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=110, color=ft.Colors.AMBER_300),
+    )
+
+    lbl_titulo_coche = ft.Text(
+        "Ninguna canción",
+        size=22,
+        weight=ft.FontWeight.BOLD,
+        max_lines=2,
+        overflow=ft.TextOverflow.ELLIPSIS,
+        text_align=ft.TextAlign.CENTER,
+    )
+    lbl_tiempo_coche = ft.Text("00:00 / 00:00", size=16, color=ft.Colors.GREY_300)
+
+    slider_progreso_coche = ft.Slider(
+        min=0,
+        max=100,
+        value=0,
+        active_color=ft.Colors.AMBER_300,
+        inactive_color=ft.Colors.GREY_700,
+        on_change_start=on_slider_start,
+        on_change_end=lambda e: page.run_task(on_slider_end, e),
+    )
+
+    btn_play_pause_coche = ft.IconButton(
+        icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
+        icon_size=88,
+        icon_color=ft.Colors.AMBER_300,
+        on_click=lambda e: page.run_task(toggle_play_pause, e),
+    )
+
+    def actualizar_vista_coche():
+        lbl_titulo_coche.value = lbl_cancion_actual.value
+        lbl_tiempo_coche.value = lbl_tiempo.value
+        slider_progreso_coche.max = slider_progreso.max
+        slider_progreso_coche.value = min(slider_progreso.value or 0, slider_progreso.max or 100)
+        btn_play_pause_coche.icon = (
+            ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+            if esta_reproduciendo
+            else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+        )
+
+        ruta_img = None
+        if 0 <= indice_actual < len(canciones_locales):
+            ruta_img = obtener_caratula(canciones_locales[indice_actual])
+
+        if ruta_img and os.path.isfile(ruta_img):
+            img_caratula_coche.src = ruta_img
+            img_caratula_coche.visible = True
+            icono_caratula_coche.visible = False
+        else:
+            img_caratula_coche.visible = False
+            icono_caratula_coche.visible = True
+
+    vista_coche = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=20, vertical=12),
+        expand=True,
+        bgcolor=ft.Colors.BLACK,
+        content=ft.Column(
+            alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            expand=True,
+            controls=[
+                ft.Stack([icono_caratula_coche, img_caratula_coche]),
+                ft.Column(
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=4,
+                    controls=[
+                        lbl_titulo_coche,
+                        lbl_tiempo_coche,
+                    ],
+                ),
+                slider_progreso_coche,
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.IconButton(
+                            icon=ft.Icons.SKIP_PREVIOUS_ROUNDED,
+                            icon_size=68,
+                            icon_color=ft.Colors.WHITE,
+                            on_click=lambda e: page.run_task(anterior_cancion, e),
+                        ),
+                        btn_play_pause_coche,
+                        ft.IconButton(
+                            icon=ft.Icons.SKIP_NEXT_ROUNDED,
+                            icon_size=68,
+                            icon_color=ft.Colors.WHITE,
+                            on_click=lambda e: page.run_task(siguiente_cancion, e),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
+    # ================= FIN MODO COCHE =================
 
 
 
@@ -5491,17 +5614,22 @@ def main(page: ft.Page):
         ),
     )
 
+    def al_cambiar_pestana(e):
+        idx = e.control.selected_index
+        barra_reproductor.visible = (idx != 8)
+        if idx == 6:
+            generar_sugerencias_historial()
+        elif idx == 7:
+            _actualizar_cola_dj_ui()
+        elif idx == 8:
+            actualizar_vista_coche()
+        page.update()
+
     tabs = ft.Tabs(
         selected_index=0,
-        length=8,
+        length=9,
         expand=True,
-        on_change=lambda e: (
-            generar_sugerencias_historial()
-            if e.control.selected_index == 6
-            else (_actualizar_cola_dj_ui(), page.update())
-            if e.control.selected_index == 7
-            else None
-        ),
+        on_change=al_cambiar_pestana,
         content=ft.Column(
             expand=True,
             controls=[
@@ -5525,7 +5653,6 @@ def main(page: ft.Page):
                                         height=24,
                                         content=ft.Stack(
                                             controls=[
-                                                # Sol brillante arriba a la derecha
                                                 ft.Container(
                                                     right=1,
                                                     top=0,
@@ -5535,7 +5662,6 @@ def main(page: ft.Page):
                                                         color=ft.Colors.AMBER_300,
                                                     ),
                                                 ),
-                                                # Palmera a la izquierda
                                                 ft.Container(
                                                     left=0,
                                                     top=2,
@@ -5545,7 +5671,6 @@ def main(page: ft.Page):
                                                         color=ft.Colors.GREEN_400,
                                                     ),
                                                 ),
-                                                # Auriculares en primer plano
                                                 ft.Container(
                                                     right=2,
                                                     bottom=0,
@@ -5563,9 +5688,10 @@ def main(page: ft.Page):
                                     label="DJ",
                                     icon=ft.Icon(ft.Icons.EQUALIZER_ROUNDED, color=ft.Colors.CYAN_300),
                                 ),
-
-                                
-
+                                ft.Tab(
+                                    label="Coche",
+                                    icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color=ft.Colors.AMBER_300),
+                                ),
                             ],
                         ),
                         logo_ar_player,
@@ -5582,11 +5708,13 @@ def main(page: ft.Page):
                         vista_historial,
                         vista_sugerencias,
                         vista_dj,
+                        vista_coche,
                     ],
                 ),
             ],
         ),
     )
+
 
 
     lista_lyrics_ui = ft.ListView(expand=True, spacing=6, auto_scroll=False)
