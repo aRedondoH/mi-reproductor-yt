@@ -4139,18 +4139,19 @@ def main(page: ft.Page):
                     datos = json.load(f)
                     if isinstance(datos, dict):
                         for k, v in datos.items():
-                            if isinstance(v, list) and len(v) >= 2:
-                                cache_bpm_dj[k] = tuple(v)
+                            if isinstance(v, list) and len(v) == 7 and v[6] == "v2":
+                                cache_bpm_dj[k] = tuple(v[:6])
             except Exception:
                 pass
 
     def _guardar_bpm_disco():
         try:
-            serializable = {k: list(v) for k, v in cache_bpm_dj.items()}
+            serializable = {k: list(v) + ["v2"] for k, v in cache_bpm_dj.items()}
             with open(ruta_bpm_cache, "w", encoding="utf-8") as f:
                 json.dump(serializable, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+
 
     def _analizar_beatgrid_pista(ruta_archivo):
         if ruta_archivo in cache_bpm_dj and len(cache_bpm_dj[ruta_archivo]) == 6:
@@ -4307,31 +4308,9 @@ def main(page: ft.Page):
         rate_e = info_e.get("rate", 1.0) or 1.0
         beat_ms_m = 60000.0 / bpm_m
         beat_ms_e = 60000.0 / (info_e["bpm"] if info_e["bpm"] > 0 else bpm_m)
-        bar_ms_m = beat_ms_m * 4.0
-        bar_ms_e = beat_ms_e * 4.0
 
-        # 1. Calcular posición exacta dentro del compás de 4 tiempos (1-2-3-4)
-        ahora = time.monotonic()
-        pos_m = info_m["pos_ms"] + ((ahora - info_m.get("pos_ts", ahora)) * 1000.0 * rate_m)
-        bar_off_m = info_m.get("bar_offset_ms", info_m.get("offset_ms", 0))
-        fase_compas_m = ((pos_m - bar_off_m) % bar_ms_m) / bar_ms_m
-
-        bar_off_e = info_e.get("bar_offset_ms", info_e.get("offset_ms", 0))
-        cue_base = info_e.get("cue_in_ms", bar_off_e)
-        num_compas = max(0, round((cue_base - bar_off_e) / bar_ms_e))
-        destino_ms = int(bar_off_e + (num_compas * bar_ms_e) + (fase_compas_m * bar_ms_e) + (140.0 * rate_e))
-
-        if info_e["dur_ms"] > 0:
-            destino_ms = max(0, min(info_e["dur_ms"] - 2000, destino_ms))
-
-        await deck_e.seek(ft.Duration(milliseconds=destino_ms))
-        info_e["pos_ms"] = destino_ms
-        info_e["pos_ts"] = time.monotonic()
-        await asyncio.sleep(0.22 if page.web else 0.16)
-
-        # 2. Bucle cerrado de bloqueo de fase (Phase-Lock sobre el golpe)
-        for _ in range(18):
-            await asyncio.sleep(0.12)
+        for _ in range(16):
+            await asyncio.sleep(0.10)
             if not info_m["sonando"] or not info_e["sonando"]:
                 break
 
@@ -4348,15 +4327,16 @@ def main(page: ft.Page):
             elif error < -0.5:
                 error += 1.0
 
-            if abs(error) < 0.012:  # Error inferior a ~6ms: bombos perfectamente fusionados
+            if abs(error) < 0.015:
                 break
 
-            ajuste = max(-0.07, min(0.07, error * 0.42))
-            deck_e.playback_rate = round(rate_e * (1.0 + ajuste), 3)
+            ajuste = max(-0.045, min(0.045, error * 0.35))
+            deck_e.playback_rate = round(rate_e * (1.0 + ajuste), 4)
             deck_e.update()
 
         deck_e.playback_rate = rate_e
         deck_e.update()
+
 
 
 
@@ -4445,14 +4425,19 @@ def main(page: ft.Page):
         pos = max(0, e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0))
         deck_a_info["pos_ms"] = pos
         deck_a_info["pos_ts"] = time.monotonic()
-        dur_efectiva = deck_a_info.get("outro_ms") or deck_a_info["dur_ms"]
-        if dur_efectiva > 0 and plato_activo == "A":
-            _pintar_onda_automix("A", min(1.0, pos / max(1, deck_a_info["dur_ms"] or dur_efectiva)))
-            restante_s = max(0, (dur_efectiva - pos) // 1000)
+
+        dur_total = deck_a_info["dur_ms"]
+        outro = deck_a_info.get("outro_ms") or dur_total
+        punto_mezcla_ms = outro if (dur_total > 0 and outro > dur_total * 0.65) else dur_total
+
+        if punto_mezcla_ms > 0 and plato_activo == "A":
+            _pintar_onda_automix("A", min(1.0, pos / max(1, dur_total or punto_mezcla_ms)))
+            restante_ms = max(0, punto_mezcla_ms - pos)
+            restante_s = restante_ms / 1000.0
             if not autodj_en_transicion:
-                lbl_automix_meta.value = f"{int(round(deck_a_info['bpm']))} BPM • Restante -{restante_s}s"
-            if autodj_activo and not autodj_en_transicion:
-                if restante_s <= autodj_crossfade_seg and dur_efectiva > (autodj_crossfade_seg * 1000 + 3000):
+                lbl_automix_meta.value = f"{int(round(deck_a_info['bpm']))} BPM • Mezcla en {int(restante_s)}s"
+            if autodj_activo and not autodj_en_transicion and len(cola_autodj) > 1:
+                if restante_s <= autodj_crossfade_seg and punto_mezcla_ms > (autodj_crossfade_seg * 1000 + 4000):
                     page.run_task(_ejecutar_transicion_autodj, "A", "B")
 
         if not app_en_segundo_plano and tabs.selected_index == 7:
@@ -4462,14 +4447,19 @@ def main(page: ft.Page):
         pos = max(0, e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0))
         deck_b_info["pos_ms"] = pos
         deck_b_info["pos_ts"] = time.monotonic()
-        dur_efectiva = deck_b_info.get("outro_ms") or deck_b_info["dur_ms"]
-        if dur_efectiva > 0 and plato_activo == "B":
-            _pintar_onda_automix("B", min(1.0, pos / max(1, deck_b_info["dur_ms"] or dur_efectiva)))
-            restante_s = max(0, (dur_efectiva - pos) // 1000)
+
+        dur_total = deck_b_info["dur_ms"]
+        outro = deck_b_info.get("outro_ms") or dur_total
+        punto_mezcla_ms = outro if (dur_total > 0 and outro > dur_total * 0.65) else dur_total
+
+        if punto_mezcla_ms > 0 and plato_activo == "B":
+            _pintar_onda_automix("B", min(1.0, pos / max(1, dur_total or punto_mezcla_ms)))
+            restante_ms = max(0, punto_mezcla_ms - pos)
+            restante_s = restante_ms / 1000.0
             if not autodj_en_transicion:
-                lbl_automix_meta.value = f"{int(round(deck_b_info['bpm']))} BPM • Restante -{restante_s}s"
-            if autodj_activo and not autodj_en_transicion:
-                if restante_s <= autodj_crossfade_seg and dur_efectiva > (autodj_crossfade_seg * 1000 + 3000):
+                lbl_automix_meta.value = f"{int(round(deck_b_info['bpm']))} BPM • Mezcla en {int(restante_s)}s"
+            if autodj_activo and not autodj_en_transicion and len(cola_autodj) > 1:
+                if restante_s <= autodj_crossfade_seg and punto_mezcla_ms > (autodj_crossfade_seg * 1000 + 4000):
                     page.run_task(_ejecutar_transicion_autodj, "B", "A")
 
         if not app_en_segundo_plano and tabs.selected_index == 7:
@@ -4520,7 +4510,6 @@ def main(page: ft.Page):
         except ValueError:
             pass
 
-        # Si la carpeta elegida en Windows/Web está fuera de assets_dir, copiarla a caché web
         import shutil
         carpeta_web_dj = os.path.join(raiz_assets, ".dj_web_cache")
         os.makedirs(carpeta_web_dj, exist_ok=True)
@@ -4531,8 +4520,6 @@ def main(page: ft.Page):
         rel_cache = f".dj_web_cache/{nombre_arch}"
         return "/" + urllib.parse.quote(rel_cache) if page.web else f"/{rel_cache}"
 
-
-
     def _obtener_duracion_archivo_ms(ruta_local):
         try:
             import mutagen
@@ -4541,7 +4528,8 @@ def main(page: ft.Page):
                 return int(f.info.length * 1000)
         except Exception:
             pass
-        return 0
+        dur_nat = _obtener_duracion_nativa_s(ruta_local)
+        return int(dur_nat * 1000) if dur_nat > 0 else 0
 
     precargando_siguiente_dj = False
 
@@ -4555,18 +4543,14 @@ def main(page: ft.Page):
         sig_idx = (indice_autodj + 1) % len(cola_autodj)
         sig_ruta = cola_autodj[sig_idx]
         info_sig = deck_a_info if plato_sig == "A" else deck_b_info
-        if info_sig.get("ruta") == sig_ruta:
+        if info_sig.get("ruta") == sig_ruta and info_sig.get("listo"):
             return
         precargando_siguiente_dj = True
         try:
             info_act = deck_a_info if plato_actual == "A" else deck_b_info
-            deck_sig = deck_a if plato_sig == "A" else deck_b
-            deck_sig.volume = 0.0
-            deck_sig.update()
             await _cargar_pista_en_plato(plato_sig, sig_ruta, bpm_objetivo=info_act.get("bpm"))
         finally:
             precargando_siguiente_dj = False
-
 
     async def _cargar_pista_en_plato(plato, ruta_local, bpm_objetivo=None):
         titulo = os.path.splitext(os.path.basename(ruta_local))[0]
@@ -4575,12 +4559,21 @@ def main(page: ft.Page):
         if dur_respaldo_ms <= 0 and outro_ms > 0:
             dur_respaldo_ms = outro_ms
 
+        bpm_ajustado = bpm_pista
+        if bpm_objetivo and bpm_pista > 0:
+            while bpm_ajustado * 1.5 < bpm_objetivo:
+                bpm_ajustado *= 2.0
+            while bpm_ajustado * 0.67 > bpm_objetivo:
+                bpm_ajustado /= 2.0
+
         rate = 1.0
-        if autodj_sync_bpm and bpm_objetivo and bpm_pista > 0:
-            rate = max(0.85, min(1.15, round(bpm_objetivo / bpm_pista, 3)))
+        if autodj_sync_bpm and bpm_objetivo and bpm_ajustado > 0:
+            ratio = bpm_objetivo / bpm_ajustado
+            if 0.86 <= ratio <= 1.14:
+                rate = round(ratio, 4)
 
         src_deck = await asyncio.to_thread(_ruta_para_reproductor_dj, ruta_local)
-        bpm_efectivo = round(bpm_pista * rate, 1)
+        bpm_efectivo = round(bpm_ajustado * rate, 2)
 
         info_dest = deck_a_info if plato == "A" else deck_b_info
         deck_dest = deck_a if plato == "A" else deck_b
@@ -4591,16 +4584,28 @@ def main(page: ft.Page):
             pass
 
         info_dest.update({
-            "ruta": ruta_local, "titulo": titulo, "bpm": bpm_efectivo,
-            "bpm_base": bpm_pista, "offset_ms": offset_ms, "bar_offset_ms": bar_offset_ms,
-            "cue_in_ms": cue_in_ms, "outro_ms": outro_ms,
-            "pos_ms": 0, "dur_ms": dur_respaldo_ms, "waveform": wf, "pos_ts": 0.0, "rate": rate,
+            "ruta": ruta_local,
+            "titulo": titulo,
+            "bpm": bpm_efectivo,
+            "bpm_base": bpm_ajustado,
+            "offset_ms": offset_ms,
+            "bar_offset_ms": bar_offset_ms,
+            "cue_in_ms": cue_in_ms,
+            "outro_ms": outro_ms,
+            "pos_ms": 0,
+            "dur_ms": dur_respaldo_ms,
+            "waveform": wf,
+            "pos_ts": 0.0,
+            "rate": rate,
             "sonando": False,
+            "listo": True,
         })
         deck_dest.src = src_deck
         deck_dest.playback_rate = rate
         deck_dest.update()
-        await asyncio.sleep(0.45 if page.web else 0.25)
+        await asyncio.sleep(0.35 if page.web else 0.18)
+
+
 
 
     async def _ejecutar_transicion_autodj(desde_plato, hacia_plato):
@@ -4609,24 +4614,29 @@ def main(page: ft.Page):
             return
         autodj_en_transicion = True
         try:
+            espera_precarga = 0
+            while precargando_siguiente_dj and espera_precarga < 25:
+                await asyncio.sleep(0.1)
+                espera_precarga += 1
+
             info_origen = deck_a_info if desde_plato == "A" else deck_b_info
             info_destino = deck_b_info if hacia_plato == "B" else deck_a_info
             deck_origen = deck_a if desde_plato == "A" else deck_b
             deck_destino = deck_b if hacia_plato == "B" else deck_a
 
-            bpm_maestro = info_origen["bpm"]
+            bpm_maestro = info_origen["bpm"] or 120.0
             sig_idx = (indice_autodj + 1) % len(cola_autodj)
             siguiente_ruta = cola_autodj[sig_idx]
 
-            if plato_precargado_manual == hacia_plato and info_destino["ruta"]:
+            if plato_precargado_manual == hacia_plato and info_destino.get("ruta"):
                 plato_precargado_manual = None
                 if info_destino["ruta"] in cola_autodj:
                     indice_autodj = cola_autodj.index(info_destino["ruta"])
-            elif info_destino.get("ruta") == siguiente_ruta:
+            elif info_destino.get("ruta") == siguiente_ruta and info_destino.get("listo"):
                 indice_autodj = sig_idx
             else:
                 indice_autodj = sig_idx
-                lbl_automix_meta.value = "Preparando transición suave..."
+                lbl_automix_meta.value = "Analizando y preparando pista..."
                 _actualizar_cola_dj_ui()
                 page.update()
                 await _cargar_pista_en_plato(hacia_plato, siguiente_ruta, bpm_objetivo=bpm_maestro)
@@ -4638,40 +4648,59 @@ def main(page: ft.Page):
                 bpm_base_dest /= 2.0
 
             ratio_bpm = bpm_maestro / max(1.0, bpm_base_dest)
-            sync_aplicable = autodj_sync_bpm and (0.88 <= ratio_bpm <= 1.12)
-            rate_inicial = round(ratio_bpm, 3) if sync_aplicable else 1.0
+            sync_aplicable = autodj_sync_bpm and (0.86 <= ratio_bpm <= 1.14)
+            rate_inicial = round(ratio_bpm, 4) if sync_aplicable else 1.0
 
             info_destino["rate"] = rate_inicial
-            info_destino["bpm"] = round(bpm_base_dest * rate_inicial, 1)
+            info_destino["bpm"] = round(bpm_base_dest * rate_inicial, 2)
+            info_destino["listo"] = False
+
+            cue_inicio_ms = info_destino.get("cue_in_ms") or info_destino.get("bar_offset_ms") or 0
+            if info_destino["dur_ms"] > 30000 and cue_inicio_ms > int(info_destino["dur_ms"] * 0.25):
+                cue_inicio_ms = info_destino.get("bar_offset_ms") or 0
+
+            if sync_aplicable and info_origen["sonando"] and bpm_maestro > 0:
+                rate_m = info_origen.get("rate", 1.0) or 1.0
+                bar_ms_m = (60000.0 / bpm_maestro) * 4.0
+                bar_off_m = info_origen.get("bar_offset_ms", info_origen.get("offset_ms", 0))
+                ahora = time.monotonic()
+                pos_m_actual = info_origen["pos_ms"] + ((ahora - info_origen.get("pos_ts", ahora)) * 1000.0 * rate_m)
+                transcurrido_en_compas = (pos_m_actual - bar_off_m) % bar_ms_m
+                espera_hasta_beat1_s = (bar_ms_m - transcurrido_en_compas) / 1000.0
+                if 0.04 < espera_hasta_beat1_s < 2.5:
+                    lbl_automix_meta.value = "Esperando entrada de compás..."
+                    page.update()
+                    await asyncio.sleep(espera_hasta_beat1_s)
+
             deck_destino.volume = 0.0
             deck_destino.playback_rate = rate_inicial
             deck_destino.update()
+            await asyncio.sleep(0.04)
 
             await deck_destino.play()
             info_destino["sonando"] = True
             info_destino["pos_ts"] = time.monotonic()
 
-            if sync_aplicable:
+            if cue_inicio_ms > 80:
+                await asyncio.sleep(0.06)
+                await deck_destino.seek(ft.Duration(milliseconds=int(cue_inicio_ms)))
+                info_destino["pos_ms"] = int(cue_inicio_ms)
+                info_destino["pos_ts"] = time.monotonic()
+
+            if sync_aplicable and info_origen["sonando"]:
                 await _sincronizar_fase_platos(desde_plato, hacia_plato)
-            else:
-                cue_ms = info_destino.get("cue_in_ms", 0)
-                if info_destino["dur_ms"] > 35000 and 500 < cue_ms < int(info_destino["dur_ms"] * 0.25):
-                    await deck_destino.seek(ft.Duration(milliseconds=cue_ms))
-                    info_destino["pos_ms"] = cue_ms
-                    info_destino["pos_ts"] = time.monotonic()
 
-
-            lbl_automix_meta.value = f"✨ AutoMix ({autodj_crossfade_seg}s)..."
+            lbl_automix_meta.value = f"🎧 Mezclando ({autodj_crossfade_seg}s) • {int(round(info_destino['bpm']))} BPM"
+            _actualizar_cola_dj_ui()
             page.update()
 
-            import math
-            dur_real_fade = max(3, int(autodj_crossfade_seg))
-            if info_origen["dur_ms"] > 0:
+            dur_real_fade = max(3.0, float(autodj_crossfade_seg))
+            if info_origen["dur_ms"] > 0 and info_origen["sonando"]:
                 restante_real_s = (info_origen["dur_ms"] - info_origen["pos_ms"]) / 1000.0
-                if 2.5 < restante_real_s < dur_real_fade:
-                    dur_real_fade = restante_real_s
+                if 2.0 < restante_real_s < dur_real_fade:
+                    dur_real_fade = max(2.0, restante_real_s - 0.3)
 
-            pasos = max(24, int(dur_real_fade * 8))
+            pasos = max(30, int(dur_real_fade * 12))
             espera_paso = dur_real_fade / pasos
             inicio_cf = 0.0 if hacia_plato == "B" else 1.0
             fin_cf = 1.0 if hacia_plato == "B" else 0.0
@@ -4680,16 +4709,19 @@ def main(page: ft.Page):
                 if not autodj_activo:
                     break
                 t = step / pasos
-                suave = t * t * (3.0 - 2.0 * t)
+                suave = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
                 pos_actual_cf = inicio_cf + (fin_cf - inicio_cf) * suave
                 slider_crossfader.value = pos_actual_cf
                 _aplicar_volumen_crossfader(pos_actual_cf)
-                if not app_en_segundo_plano and tabs.selected_index == 7 and step % 2 == 0:
+                if not app_en_segundo_plano and tabs.selected_index == 7 and step % 3 == 0:
                     page.update()
                 await asyncio.sleep(espera_paso)
 
             if autodj_activo:
-                await deck_origen.pause()
+                try:
+                    await deck_origen.pause()
+                except Exception:
+                    pass
                 deck_origen.volume = 0.0
                 deck_origen.update()
                 deck_destino.volume = 1.0
@@ -4700,22 +4732,24 @@ def main(page: ft.Page):
                 _actualizar_cabecera_automix()
                 _actualizar_cola_dj_ui()
 
-                if abs(rate_inicial - 1.0) > 0.004:
-                    for k in range(1, 9):
+                if abs(rate_inicial - 1.0) > 0.003:
+                    pasos_ramp = 12
+                    for k in range(1, pasos_ramp + 1):
                         if not autodj_activo:
                             break
-                        r_interp = round(rate_inicial + (1.0 - rate_inicial) * (k / 8.0), 3)
+                        r_interp = round(rate_inicial + (1.0 - rate_inicial) * (k / pasos_ramp), 4)
                         deck_destino.playback_rate = r_interp
                         deck_destino.update()
                         info_destino["rate"] = r_interp
-                        info_destino["bpm"] = round(bpm_base_dest * r_interp, 1)
-                        await asyncio.sleep(0.45)
+                        info_destino["bpm"] = round(bpm_base_dest * r_interp, 2)
+                        await asyncio.sleep(0.5)
 
                 lbl_automix_meta.value = f"{int(round(info_destino['bpm']))} BPM • AutoMix activo"
                 page.update()
                 page.run_task(_precargar_siguiente_plato, plato_activo)
         finally:
             autodj_en_transicion = False
+
 
 
     async def saltar_a_cancion_automix(ruta_local):
