@@ -14,7 +14,9 @@ dependencies = [
     "mutagen",
     "miniaudio",
     "numpy",
+    "imageio-ffmpeg",
 ]
+
 
 
 [tool.flet]
