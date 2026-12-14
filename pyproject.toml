@@ -12,7 +12,10 @@ dependencies = [
     "yt-dlp",
     "nest-asyncio",
     "mutagen",
+    "miniaudio",
+    "numpy",
 ]
+
 
 [tool.flet]
 org = "com.arh"

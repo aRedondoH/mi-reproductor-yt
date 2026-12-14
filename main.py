@@ -80,11 +80,12 @@ def main(page: ft.Page):
         ultimo_clic_notif = ahora
 
         if e.action_id == "prev":
-            asyncio.create_task(anterior_cancion(None))
+            page.run_task(anterior_cancion, None)
         elif e.action_id == "play_pause":
-            asyncio.create_task(toggle_play_pause(None))
+            page.run_task(toggle_play_pause, None)
         elif e.action_id == "next":
-            asyncio.create_task(siguiente_cancion(None))
+            page.run_task(siguiente_cancion, None)
+
 
 
 
@@ -143,24 +144,25 @@ def main(page: ft.Page):
                             id="prev",
                             title="Anterior",
                             cancel_notification=False,
-                            foreground=False,
+                            foreground=True,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="play_pause",
                             title="Pausar" if reproduciendo else "Reproducir",
                             cancel_notification=False,
-                            foreground=False,
+                            foreground=True,
                             require_authentication=False,
                         ),
                         ftn.NotificationAction(
                             id="next",
                             title="Siguiente",
                             cancel_notification=False,
-                            foreground=False,
+                            foreground=True,
                             require_authentication=False,
                         ),
                     ],
+
 
 
                     options=ftn.NotificationOptions(android=android_opts),
@@ -495,6 +497,9 @@ def main(page: ft.Page):
                     page.update()
                 elif video_player:
                     video_player.update()
+                else:
+                    audio_player.update()
+
 
 
                 registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
@@ -4159,130 +4164,106 @@ def main(page: ft.Page):
         muestras_pcm = None
         sr = 8000
 
-
         try:
-            import mutagen
-            audio_tag = mutagen.File(ruta_archivo)
-            if audio_tag and getattr(audio_tag, "tags", None):
-                for clave in ("TBPM", "tmpo", "BPM", "bpm"):
-                    if clave in audio_tag.tags:
-                        val_raw = audio_tag.tags[clave]
-                        val_num = val_raw[0] if isinstance(val_raw, (list, tuple)) else val_raw
-                        bpm_tag = float(str(val_num).strip())
-                        if 50.0 <= bpm_tag <= 220.0:
-                            bpm_calc = round(bpm_tag, 1)
-                            break
-        except Exception:
-            pass
-
-        try:
-            import subprocess, struct
-            cmd = ["ffmpeg", "-v", "quiet", "-i", ruta_archivo, "-t", "90", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6)
-            if res.stdout and len(res.stdout) > 24000:
-                muestras_pcm = struct.unpack(f"<{len(res.stdout)//2}h", res.stdout)
+            import miniaudio
+            dec = miniaudio.decode_file(
+                ruta_archivo,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=sr,
+            )
+            muestras_pcm = dec.samples
         except Exception:
             pass
 
         if muestras_pcm is None:
             try:
-                import miniaudio
-                dec = miniaudio.decode_file(ruta_archivo, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=sr)
-                muestras_pcm = dec.samples[:sr * 90]
+                import subprocess, struct
+                cmd = ["ffmpeg", "-v", "quiet", "-i", ruta_archivo, "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+                if res.stdout and len(res.stdout) > 24000:
+                    muestras_pcm = struct.unpack(f"<{len(res.stdout)//2}h", res.stdout)
             except Exception:
                 pass
-
-        if muestras_pcm is None and ruta_archivo.lower().endswith(".wav"):
-            try:
-                import wave, struct
-                with wave.open(ruta_archivo, "rb") as w:
-                    n_ch = w.getnchannels()
-                    sw = w.getsampwidth()
-                    fr = w.getframerate()
-                    raw = w.readframes(min(w.getnframes(), fr * 60))
-                if sw == 2 and fr > 0:
-                    total_s = len(raw) // 2
-                    vals = struct.unpack(f"<{total_s}h", raw)
-                    paso = max(1, (fr // sr) * n_ch)
-                    muestras_pcm = vals[::paso]
-            except Exception:
-                pass
-
 
         if muestras_pcm and len(muestras_pcm) > sr * 10:
+            import numpy as np
+            arr = np.asarray(muestras_pcm, dtype=np.float32)
+            dur_total_ms = int((len(arr) / sr) * 1000)
+
+            # 1. Forma de onda y detección exacta de final de canción (Outro)
             num_barras = 48
-            bloque_wf = max(1, len(muestras_pcm) // num_barras)
-            picos_wf = [max((abs(x) for x in muestras_pcm[i:i + bloque_wf]), default=0) for i in range(0, num_barras * bloque_wf, bloque_wf)]
-            max_wf = max(picos_wf) or 1
-            waveform = [round(max(0.18, v / max_wf), 2) for v in picos_wf[:num_barras]]
-            
-            dur_est_ms = int((len(muestras_pcm) / sr) * 1000)
-            umbral_silencio = max_wf * 0.06
-            for idx_b in range(len(picos_wf) - 1, int(len(picos_wf) * 0.6), -1):
-                if picos_wf[idx_b] > umbral_silencio:
-                    outro_ms = int(((idx_b + 1) / len(picos_wf)) * dur_est_ms)
+            bloque_wf = max(1, len(arr) // num_barras)
+            recorte = arr[:num_barras * bloque_wf].reshape(num_barras, bloque_wf)
+            picos_wf = np.max(np.abs(recorte), axis=1)
+            max_wf = float(np.max(picos_wf)) or 1.0
+            waveform = [round(max(0.18, float(v) / max_wf), 2) for v in picos_wf]
+
+            umbral_outro = max_wf * 0.08
+            outro_ms = dur_total_ms
+            for idx_b in range(num_barras - 1, int(num_barras * 0.65), -1):
+                if picos_wf[idx_b] > umbral_outro:
+                    outro_ms = int(((idx_b + 1) / num_barras) * dur_total_ms)
                     break
 
-
-            inicio_m = min(sr * 5, len(muestras_pcm) // 6)
-            fin_m = min(sr * 55, len(muestras_pcm))
-            tramo = muestras_pcm[inicio_m:fin_m]
-
-            graves = []
+            # 2. Filtro paso-bajo (aislar bombo < 150Hz) y envolvente de energía cada 5ms
+            win = sr // 200  # 40 muestras = 5ms
+            alpha = 0.11
+            graves = np.zeros_like(arr)
             y_prev = 0.0
-            for x in tramo:
-                y_prev = y_prev + 0.10 * (x - y_prev)
-                graves.append(abs(y_prev))
+            for i in range(len(arr)):
+                y_prev += alpha * (arr[i] - y_prev)
+                graves[i] = abs(y_prev)
 
-            win = sr // 200
-            energias = [sum(graves[i:i + win]) / win for i in range(0, len(graves) - win, win)]
-            flujo = [max(0.0, energias[i] - energias[i - 1]) for i in range(1, len(energias))]
-            umbral = (sum(flujo) / max(1, len(flujo))) * 2.1
-            picos = [i for i in range(1, len(flujo) - 1) if flujo[i] > umbral and flujo[i] > flujo[i - 1] and flujo[i] >= flujo[i + 1]]
+            n_frames = len(graves) // win
+            env = np.mean(graves[:n_frames * win].reshape(n_frames, win), axis=1)
+            flujo = np.maximum(0.0, np.diff(env, prepend=env[0]))
 
-            if bpm_calc <= 0 and len(picos) >= 8:
-                conteo = {}
-                for i in range(len(picos)):
-                    for j in range(i + 1, min(i + 8, len(picos))):
-                        diff = picos[j] - picos[i]
-                        if 65 <= diff <= 160:
-                            conteo[diff] = conteo.get(diff, 0) + 1
-                if conteo:
-                    mejor_diff = max(conteo, key=conteo.get)
-                    bpm_calc = round(12000.0 / mejor_diff, 1)
+            # 3. Autocorrelación sobre el tramo central para hallar el BPM exacto
+            ini_f = min(len(flujo) // 6, 3000)
+            fin_f = min(len(flujo), ini_f + 12000)  # 60 segundos centrales
+            tramo_f = flujo[ini_f:fin_f]
 
-            if bpm_calc > 0 and picos:
+            if len(tramo_f) > 1000:
+                tramo_norm = tramo_f - np.mean(tramo_f)
+                ac = np.correlate(tramo_norm, tramo_norm, mode="full")[len(tramo_norm) - 1:]
+                # Rango de 75 BPM (160 frames) a 165 BPM (72 frames)
+                lag_min, lag_max = 72, min(160, len(ac) - 1)
+                mejor_lag = lag_min + int(np.argmax(ac[lag_min:lag_max]))
+                bpm_calc = round(12000.0 / mejor_lag, 2)
+
                 while bpm_calc < 85.0:
                     bpm_calc *= 2.0
                 while bpm_calc > 165.0:
                     bpm_calc /= 2.0
-                pico_maestro = max(picos, key=lambda idx_p: flujo[idx_p])
-                tiempo_pico_ms = (inicio_m / sr * 1000.0) + (pico_maestro * 5.0)
+
+                # 4. Alineación de fase de rejilla (BeatGrid Phase Alignment)
+                beat_frames = 12000.0 / bpm_calc
+                period = int(round(beat_frames))
+                mejor_fase = 0
+                max_energia_rejilla = -1.0
+                for fase in range(period):
+                    energia = float(np.sum(tramo_f[fase::period]))
+                    if energia > max_energia_rejilla:
+                        max_energia_rejilla = energia
+                        mejor_fase = fase
+
+                primer_golpe_frame = ini_f + mejor_fase
                 beat_ms = 60000.0 / bpm_calc
-                offset_ms = int(round(tiempo_pico_ms % beat_ms))
-                primer_pico = picos[0]
-                cue_in_ms = int((inicio_m / sr * 1000.0) + (primer_pico * 5.0))
+                offset_ms = int(round((primer_golpe_frame * 5.0) % beat_ms))
+
+                # Buscar el primer golpe con energía real para entrar (Cue-In)
+                umbral_entrada = float(np.percentile(tramo_f, 82))
+                cue_in_ms = offset_ms
+                for f_idx in range(int(offset_ms / 5.0), min(len(flujo), int(25000 / 5.0)), period):
+                    if flujo[f_idx] >= umbral_entrada:
+                        cue_in_ms = int(round(f_idx * 5.0))
+                        break
         else:
-            try:
-                tam = os.path.getsize(ruta_archivo)
-                with open(ruta_archivo, "rb") as f:
-                    datos = f.read(min(tam, 1500000))
-                num_barras = 48
-                paso = max(1, len(datos) // num_barras)
-                vals = [sum(abs(b - 128) for b in datos[i:i + paso:16]) / max(1, len(datos[i:i + paso:16])) for i in range(0, num_barras * paso, paso)]
-                max_v = max(vals) or 1
-                waveform = [round(max(0.2, v / max_v), 2) for v in vals[:num_barras]]
-            except Exception:
-                waveform = [0.35] * 48
-
-        if bpm_calc <= 0:
+            waveform = [0.35] * 48
             bpm_calc = 120.0
-        while bpm_calc < 85.0:
-            bpm_calc *= 2.0
-        while bpm_calc > 165.0:
-            bpm_calc /= 2.0
 
-        resultado = (round(bpm_calc, 1), int(offset_ms), waveform, int(cue_in_ms), int(outro_ms))
+        resultado = (round(bpm_calc, 2), int(offset_ms), waveform, int(cue_in_ms), int(outro_ms))
         cache_bpm_dj[ruta_archivo] = resultado
         _guardar_bpm_disco()
         return resultado
@@ -4295,35 +4276,33 @@ def main(page: ft.Page):
         if bpm_m <= 0:
             return
 
-        ahora = time.monotonic()
         rate_m = info_m.get("rate", 1.0) or 1.0
         rate_e = info_e.get("rate", 1.0) or 1.0
-        pos_m_real = info_m["pos_ms"] + ((ahora - info_m.get("pos_ts", ahora)) * 1000.0 * rate_m if info_m["sonando"] else 0.0)
-        pos_e_real = info_e["pos_ms"] + ((ahora - info_e.get("pos_ts", ahora)) * 1000.0 * rate_e if info_e["sonando"] else 0.0)
-
         beat_ms_m = 60000.0 / bpm_m
         beat_ms_e = 60000.0 / (info_e["bpm"] if info_e["bpm"] > 0 else bpm_m)
-        fase_m = (pos_m_real - info_m.get("offset_ms", 0)) % beat_ms_m
-        fase_e_obj = (fase_m / beat_ms_m) * beat_ms_e
+
+        # 1. Calcular el punto de entrada exacto en compás (múltiplo de 4 golpes)
+        ahora = time.monotonic()
+        pos_m = info_m["pos_ms"] + ((ahora - info_m.get("pos_ts", ahora)) * 1000.0 * rate_m)
+        fase_m = ((pos_m - info_m.get("offset_ms", 0)) % beat_ms_m) / beat_ms_m
 
         offset_e = info_e.get("offset_ms", 0)
-        if pos_e_real < 2000 and info_e["dur_ms"] > 35000:
-            pos_e_real = max(offset_e, info_e.get("cue_in_ms", 8000))
+        cue_base = info_e.get("cue_in_ms", offset_e)
+        num_golpe = max(0, round((cue_base - offset_e) / beat_ms_e))
+        destino_ms = int(offset_e + (num_golpe * beat_ms_e) + (fase_m * beat_ms_e))
 
-        num_golpe = max(0, round((pos_e_real - offset_e) / beat_ms_e))
-        destino_ms = int(offset_e + (num_golpe * beat_ms_e) + fase_e_obj + (110.0 * rate_e))
         if info_e["dur_ms"] > 0:
-            destino_ms = max(0, min(info_e["dur_ms"] - 1000, destino_ms))
+            destino_ms = max(0, min(info_e["dur_ms"] - 2000, destino_ms))
 
         await deck_e.seek(ft.Duration(milliseconds=destino_ms))
-        info_e["pos_ms"] = destino_ms
-        info_e["pos_ts"] = time.monotonic()
+        await asyncio.sleep(0.18)  # Dejar estabilizar el buffer tras el seek
 
-        # Ajuste fino de fase (Pitch Bend ±4%) para absorber la latencia de Android
-        for _ in range(10):
-            await asyncio.sleep(0.15)
+        # 2. Bucle cerrado de sincronización (Phase-Lock / Nudging ±6%)
+        for _ in range(16):
+            await asyncio.sleep(0.12)
             if not info_m["sonando"] or not info_e["sonando"]:
                 break
+
             t_now = time.monotonic()
             pm = info_m["pos_ms"] + (t_now - info_m.get("pos_ts", t_now)) * 1000.0 * rate_m
             pe = info_e["pos_ms"] + (t_now - info_e.get("pos_ts", t_now)) * 1000.0 * rate_e
@@ -4331,21 +4310,24 @@ def main(page: ft.Page):
             fm = ((pm - info_m.get("offset_ms", 0)) % beat_ms_m) / beat_ms_m
             fe = ((pe - info_e.get("offset_ms", 0)) % beat_ms_e) / beat_ms_e
 
-            error_golpe = fm - fe
-            if error_golpe > 0.5:
-                error_golpe -= 1.0
-            elif error_golpe < -0.5:
-                error_golpe += 1.0
+            # Error normalizado entre -0.5 y +0.5 golpes
+            error = fm - fe
+            if error > 0.5:
+                error -= 1.0
+            elif error < -0.5:
+                error += 1.0
 
-            if abs(error_golpe) < 0.02:  # Menos de 10 ms de diferencia: clavado
+            if abs(error) < 0.015:  # Diferencia menor a ~7ms: bombos perfectamente clavados
                 break
 
-            bend = 1.045 if error_golpe > 0 else 0.955
-            deck_e.playback_rate = round(rate_e * bend, 3)
+            # Empuje proporcional suave (Pitch Bend)
+            ajuste = max(-0.06, min(0.06, error * 0.35))
+            deck_e.playback_rate = round(rate_e * (1.0 + ajuste), 3)
             deck_e.update()
 
         deck_e.playback_rate = rate_e
         deck_e.update()
+
 
 
     lbl_automix_sonando = ft.Text("Ninguna pista en mezcla", size=15, weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
@@ -4638,14 +4620,15 @@ def main(page: ft.Page):
             info_destino["sonando"] = True
             info_destino["pos_ts"] = time.monotonic()
 
-            cue_ms = info_destino.get("cue_in_ms", 0)
-            if info_destino["dur_ms"] > 35000 and 500 < cue_ms < int(info_destino["dur_ms"] * 0.25):
-                await deck_destino.seek(ft.Duration(milliseconds=cue_ms))
-                info_destino["pos_ms"] = cue_ms
-                info_destino["pos_ts"] = time.monotonic()
-
             if sync_aplicable:
                 await _sincronizar_fase_platos(desde_plato, hacia_plato)
+            else:
+                cue_ms = info_destino.get("cue_in_ms", 0)
+                if info_destino["dur_ms"] > 35000 and 500 < cue_ms < int(info_destino["dur_ms"] * 0.25):
+                    await deck_destino.seek(ft.Duration(milliseconds=cue_ms))
+                    info_destino["pos_ms"] = cue_ms
+                    info_destino["pos_ts"] = time.monotonic()
+
 
             lbl_automix_meta.value = f"✨ AutoMix ({autodj_crossfade_seg}s)..."
             page.update()
