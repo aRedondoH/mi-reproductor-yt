@@ -12,10 +12,9 @@ dependencies = [
     "yt-dlp",
     "nest-asyncio",
     "mutagen",
-    "miniaudio",
     "numpy",
-    "imageio-ffmpeg",
 ]
+
 
 
 
