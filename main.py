@@ -392,6 +392,17 @@ def main(page: ft.Page):
     async def reproducir_indice(indice):
         nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada
 
+        if not en_transicion_global:
+            transicion_programada = False
+            try:
+                if video_player:
+                    video_player.volume = 100.0
+                else:
+                    audio_player.volume = 1.0
+            except Exception:
+                pass
+
+
         if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
             return
 
@@ -1337,11 +1348,9 @@ def main(page: ft.Page):
     status_busqueda = ft.Text("Escribe algo para buscar", size=12, color=ft.Colors.GREY_400)
     lista_resultados_yt = ft.ListView(expand=True, spacing=6)
 
-    # Evita programar varias transiciones con los numerosos eventos de posición.
     transicion_programada = False
 
     def _comprobar_transicion_global(pos_ms):
-        """Programa una única transición cuando queda aproximadamente media duración."""
         nonlocal transicion_programada
         if (
             not transicion_activa
@@ -1354,76 +1363,74 @@ def main(page: ft.Page):
         ):
             return
 
-        try:
-            duracion = max(2, min(20, int(segundos_transicion)))
-        except (TypeError, ValueError):
-            duracion = 8
-
+        duracion = max(2, min(20, int(segundos_transicion)))
         restante_s = max(0.0, (slider_progreso.max - pos_ms) / 1000.0)
-        # No iniciar el fundido en canciones demasiado cortas.
+
+        # No iniciar transición en pistas más cortas que la propia transición + 3s
         if slider_progreso.max <= (duracion * 1000 + 3000):
             return
 
-        if 0.5 < restante_s <= (duracion * 0.55):
+        # Iniciar el fundido exactamente cuando faltan 'duracion' segundos
+        if 1.0 < restante_s <= float(duracion):
             transicion_programada = True
             page.run_task(_ejecutar_transicion_global_pista)
 
     async def _ejecutar_transicion_global_pista():
-        nonlocal en_transicion_global, transicion_programada, cambiando_pista
+        nonlocal en_transicion_global, transicion_programada, ignorar_estados_hasta
 
         if en_transicion_global or not transicion_activa or not esta_reproduciendo:
             transicion_programada = False
             return
-        if lbl_tiempo.value == "EN DIRECTO":
-            transicion_programada = False
-            return
 
         en_transicion_global = True
+        # Bloquear cualquier evento on_video_complete durante toda la transición
+        ignorar_estados_hasta = time.monotonic() + float(segundos_transicion) + 3.0
 
-        async def _poner_volumen(valor_0_a_1):
-            v_norm = max(0.0, min(1.0, float(valor_0_a_1)))
+        def _poner_volumen(valor_0_a_1):
+            v = max(0.0, min(1.0, float(valor_0_a_1)))
             try:
                 if video_player:
-                    if hasattr(video_player, "set_volume"):
-                        await video_player.set_volume(v_norm * 100.0)
-                    else:
-                        video_player.volume = v_norm * 100.0
-                        video_player.update()
+                    video_player.volume = round(v * 100.0, 1)
+                    video_player.update()
                 else:
-                    audio_player.volume = v_norm
+                    audio_player.volume = round(v, 3)
                     audio_player.update()
             except Exception:
                 pass
 
         try:
             dur_fade = max(2.0, min(20.0, float(segundos_transicion)))
-            pasos = max(10, int(dur_fade * 4))
-            espera = (dur_fade * 0.5) / pasos
+            mitad_fade = dur_fade * 0.5
+            pasos = max(10, int(mitad_fade * 5))
+            espera = mitad_fade / pasos
 
-            # 1. Fade-out
+            # 1. Bajada progresiva de volumen (Fade-Out)
             for i in range(pasos, -1, -1):
                 if not transicion_activa or not esta_reproduciendo:
                     return
-                await _poner_volumen(i / pasos)
+                _poner_volumen(i / pasos)
                 await asyncio.sleep(espera)
 
             if not transicion_activa or not esta_reproduciendo:
                 return
 
-            # 2. Cambiar a la siguiente canción
+            # 2. Cambiar de canción con volumen a 0 y bloquear doble salto
+            ignorar_estados_hasta = time.monotonic() + 2.5
             await siguiente_cancion(None, auto=True)
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.25)
 
-            # 3. Fade-in
+            # 3. Subida progresiva de volumen (Fade-In)
             for i in range(1, pasos + 1):
                 if not transicion_activa or not esta_reproduciendo:
                     break
-                await _poner_volumen(i / pasos)
+                _poner_volumen(i / pasos)
                 await asyncio.sleep(espera)
         finally:
-            await _poner_volumen(1.0)
+            _poner_volumen(1.0)
+            ignorar_estados_hasta = time.monotonic() + 1.0
             en_transicion_global = False
             transicion_programada = False
+
 
 
     async def on_video_position_change(e):
@@ -1463,12 +1470,22 @@ def main(page: ft.Page):
 
     async def on_video_complete(e):
         nonlocal esta_reproduciendo, ignorar_estados_hasta
+        if lbl_tiempo.value == "EN DIRECTO" and radio_actual_url and not pausado_por_usuario:
+            if video_player:
+                try:
+                    await video_player.play()
+                    esta_reproduciendo = True
+                except Exception:
+                    pass
+            return
+
         ahora = time.monotonic()
         if cambiando_pista or en_transicion_global or ahora < ignorar_estados_hasta:
             return
         ignorar_estados_hasta = ahora + 1.0
         esta_reproduciendo = False
         await siguiente_cancion(None, auto=True)
+
 
 
     video_player = ftv.Video(
@@ -1754,12 +1771,19 @@ def main(page: ft.Page):
                     await video_player.play()
                 except Exception:
                     pass
+                if lbl_tiempo.value == "EN DIRECTO":
+                    await asyncio.sleep(0.5)
+                    try:
+                        await video_player.play()
+                    except Exception:
+                        pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
             try:
                 page.update()
             except Exception:
                 pass
+
 
 
 
@@ -2328,13 +2352,12 @@ def main(page: ft.Page):
 
 
     
-    
-
     async def reproducir_radio(nombre, stream_url):
-        nonlocal modo_video_yt, indice_actual, esta_reproduciendo, playlist_local_cargada
+        nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada
         nonlocal radio_actual_url, radio_actual_nombre
         indice_actual = -1
         playlist_local_cargada = False
+        pausado_por_usuario = False
         radio_actual_url = stream_url
         radio_actual_nombre = nombre
 
@@ -2348,6 +2371,7 @@ def main(page: ft.Page):
         slider_progreso.max = 100
         esta_reproduciendo = True
         btn_play_pause.icon = ft.Icons.PAUSE
+        btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
         actualizar_resaltado_radios()
         page.update()
 
@@ -2355,7 +2379,7 @@ def main(page: ft.Page):
             configurar_modo_visual_video(False)
             video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
             video_player.update()
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.1)
             await video_player.jump_to(0)
             await video_player.play()
         else:
@@ -2365,6 +2389,7 @@ def main(page: ft.Page):
 
         registrar_en_historial(f"📻 {nombre}", "radio", stream_url)
         await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
+
 
     async def configurar_token_audd(e=None):
         token_actual = await prefs.get("audd_api_token") or ""
