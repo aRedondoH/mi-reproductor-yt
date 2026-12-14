@@ -390,7 +390,7 @@ def main(page: ft.Page):
 
     
     async def reproducir_indice(indice):
-        nonlocal indice_actual, esta_reproduciendo, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada
+        nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada
 
         if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
             return
@@ -398,6 +398,7 @@ def main(page: ft.Page):
         token_reproduccion += 1
         mi_token = token_reproduccion
         indice_actual = indice
+        pausado_por_usuario = False
         if not en_transicion_global:
             transicion_programada = False
         url_stream_actual = None
@@ -421,22 +422,23 @@ def main(page: ft.Page):
         if not app_en_segundo_plano:
             actualizar_lista_ui()
 
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(0.15)
         if mi_token != token_reproduccion:
             return
+
+        def _ruta_media(arch):
+            if os.path.exists("/storage/emulated/0"):
+                return os.path.join(ruta_actual, arch)
+            rel = os.path.relpath(os.path.join(ruta_actual, arch), raiz_assets).replace("\\", "/")
+            return f"/{rel}"
 
         async with reproduccion_lock:
             if mi_token != token_reproduccion:
                 return
 
             cambiando_pista = True
-            ignorar_estados_hasta = time.monotonic() + 1.5
-
-            if os.path.exists("/storage/emulated/0"):
-                ruta_completa = os.path.join(ruta_actual, nombre)
-            else:
-                rel = os.path.relpath(os.path.join(ruta_actual, nombre), raiz_assets).replace("\\", "/")
-                ruta_completa = f"/{rel}"
+            ignorar_estados_hasta = time.monotonic() + 1.2
+            ruta_completa = _ruta_media(nombre)
 
             try:
                 if video_player:
@@ -444,7 +446,7 @@ def main(page: ft.Page):
                     modo_video_yt = False
                     if not playlist_local_cargada:
                         video_player.playlist = [
-                            ftv.VideoMedia(resource=os.path.join(ruta_actual, f))
+                            ftv.VideoMedia(resource=_ruta_media(f))
                             for f in canciones_locales
                         ]
                         playlist_local_cargada = True
@@ -459,36 +461,27 @@ def main(page: ft.Page):
                     btn_play_pause.icon = ft.Icons.PAUSE
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                 else:
-                    # ... mantén aquí tu código de audio_player ...
-              
                     audio_player.src = ruta_completa
                     audio_player.update()
                     await asyncio.sleep(0.05)
                     await asyncio.wait_for(audio_player.play(), timeout=5.0)
-                    audio_player.update()
                     if pitch_porcentaje != 0.0:
                         _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
                     btn_play_pause.icon = ft.Icons.PAUSE
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
 
-
                 if not app_en_segundo_plano:
                     page.update()
-                elif video_player:
-                    video_player.update()
-                else:
-                    audio_player.update()
-
-
 
                 registrar_en_historial(os.path.splitext(nombre)[0], "local", os.path.join(ruta_actual, nombre))
                 await actualizar_notificacion_bloqueo()
             finally:
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.25)
                 if mi_token == token_reproduccion:
                     cambiando_pista = False
-                    ignorar_estados_hasta = time.monotonic() + 0.6
+                    ignorar_estados_hasta = time.monotonic() + 0.5
+
 
     async def toggle_play_pause(e):
         nonlocal esta_reproduciendo, pausado_por_usuario
@@ -872,12 +865,19 @@ def main(page: ft.Page):
         if indice_actual >= len(canciones_locales):
             indice_actual = -1
         if video_player and canciones_locales and not modo_video_yt:
+            def _ruta_scan(arch):
+                if os.path.exists("/storage/emulated/0"):
+                    return os.path.join(ruta_actual, arch)
+                rel = os.path.relpath(os.path.join(ruta_actual, arch), raiz_assets).replace("\\", "/")
+                return f"/{rel}"
+
             video_player.playlist = [
-                ftv.VideoMedia(resource=os.path.join(ruta_actual, f))
+                ftv.VideoMedia(resource=_ruta_scan(f))
                 for f in canciones_locales
             ]
             playlist_local_cargada = True
         actualizar_lista_ui()
+
 
 
 
@@ -1369,7 +1369,7 @@ def main(page: ft.Page):
             page.run_task(_ejecutar_transicion_global_pista)
 
     async def _ejecutar_transicion_global_pista():
-        nonlocal en_transicion_global, transicion_programada
+        nonlocal en_transicion_global, transicion_programada, cambiando_pista
 
         if en_transicion_global or not transicion_activa or not esta_reproduciendo:
             transicion_programada = False
@@ -1379,62 +1379,49 @@ def main(page: ft.Page):
             return
 
         en_transicion_global = True
-        volumen_original = 100.0 if video_player else 1.0
 
-        def _poner_volumen(valor):
-            # flet_video usa escala 0..100; flet_audio usa escala 0..1.
-            if video_player:
-                video_player.volume = max(0.0, min(100.0, float(valor) * 100.0))
-                video_player.update()
-            else:
-                audio_player.volume = max(0.0, min(1.0, float(valor)))
-                audio_player.update()
-
-        try:
-            dur_fade = max(2.0, min(20.0, float(segundos_transicion)))
-            pasos = max(12, int(dur_fade * 5))
-            espera = (dur_fade * 0.5) / pasos
-
-            # Fade-out: bajar el volumen durante la primera mitad.
-            for i in range(pasos, -1, -1):
-                if not transicion_activa or not esta_reproduciendo:
-                    return
-                _poner_volumen(i / pasos)
-                await asyncio.sleep(espera)
-
-            if not transicion_activa or not esta_reproduciendo:
-                return
-
-            # Cambiar de pista solo después de completar el fade-out.
-            await siguiente_cancion(None, auto=True)
-            await asyncio.sleep(0.15)
-
-            if not transicion_activa or not esta_reproduciendo:
-                return
-
-            # Fade-in: recuperar el volumen en la nueva pista.
-            for i in range(1, pasos + 1):
-                if not transicion_activa or not esta_reproduciendo:
-                    break
-                _poner_volumen(i / pasos)
-                await asyncio.sleep(espera)
-        except asyncio.CancelledError:
-            raise
-        except Exception as err:
-            # Un error de volumen no debe detener la reproducción.
-            print(f"[Transición] {type(err).__name__}: {err}")
-        finally:
+        async def _poner_volumen(valor_0_a_1):
+            v_norm = max(0.0, min(1.0, float(valor_0_a_1)))
             try:
-                # Nunca dejar el reproductor silenciado, aunque se desactive
-                # la opción o falle el cambio de canción durante el fundido.
                 if video_player:
-                    video_player.volume = volumen_original
-                    video_player.update()
+                    if hasattr(video_player, "set_volume"):
+                        await video_player.set_volume(v_norm * 100.0)
+                    else:
+                        video_player.volume = v_norm * 100.0
+                        video_player.update()
                 else:
-                    audio_player.volume = volumen_original
+                    audio_player.volume = v_norm
                     audio_player.update()
             except Exception:
                 pass
+
+        try:
+            dur_fade = max(2.0, min(20.0, float(segundos_transicion)))
+            pasos = max(10, int(dur_fade * 4))
+            espera = (dur_fade * 0.5) / pasos
+
+            # 1. Fade-out
+            for i in range(pasos, -1, -1):
+                if not transicion_activa or not esta_reproduciendo:
+                    return
+                await _poner_volumen(i / pasos)
+                await asyncio.sleep(espera)
+
+            if not transicion_activa or not esta_reproduciendo:
+                return
+
+            # 2. Cambiar a la siguiente canción
+            await siguiente_cancion(None, auto=True)
+            await asyncio.sleep(0.2)
+
+            # 3. Fade-in
+            for i in range(1, pasos + 1):
+                if not transicion_activa or not esta_reproduciendo:
+                    break
+                await _poner_volumen(i / pasos)
+                await asyncio.sleep(espera)
+        finally:
+            await _poner_volumen(1.0)
             en_transicion_global = False
             transicion_programada = False
 
@@ -1477,9 +1464,9 @@ def main(page: ft.Page):
     async def on_video_complete(e):
         nonlocal esta_reproduciendo, ignorar_estados_hasta
         ahora = time.monotonic()
-        if cambiando_pista or ahora < ignorar_estados_hasta:
+        if cambiando_pista or en_transicion_global or ahora < ignorar_estados_hasta:
             return
-        ignorar_estados_hasta = ahora + 1.5  # Evita doble salto o bucle
+        ignorar_estados_hasta = ahora + 1.0
         esta_reproduciendo = False
         await siguiente_cancion(None, auto=True)
 
