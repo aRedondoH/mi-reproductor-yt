@@ -263,6 +263,10 @@ def main(page: ft.Page):
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
+            # La transición también debe comprobarse en el motor de audio.
+            # Esta función se define más abajo, pero el callback solo se ejecuta
+            # cuando la interfaz ya terminó de inicializarse.
+            _comprobar_transicion_global(pos_ms)
             ahora = time.monotonic()
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
                 ultimo_guardado_pos = ahora
@@ -386,7 +390,7 @@ def main(page: ft.Page):
 
     
     async def reproducir_indice(indice):
-        nonlocal indice_actual, esta_reproduciendo, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt
+        nonlocal indice_actual, esta_reproduciendo, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada
 
         if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
             return
@@ -394,6 +398,8 @@ def main(page: ft.Page):
         token_reproduccion += 1
         mi_token = token_reproduccion
         indice_actual = indice
+        if not en_transicion_global:
+            transicion_programada = False
         url_stream_actual = None
         titulo_stream_actual = None
         modo_video_yt = False
@@ -1331,63 +1337,106 @@ def main(page: ft.Page):
     status_busqueda = ft.Text("Escribe algo para buscar", size=12, color=ft.Colors.GREY_400)
     lista_resultados_yt = ft.ListView(expand=True, spacing=6)
 
+    # Evita programar varias transiciones con los numerosos eventos de posición.
+    transicion_programada = False
+
+    def _comprobar_transicion_global(pos_ms):
+        """Programa una única transición cuando queda aproximadamente media duración."""
+        nonlocal transicion_programada
+        if (
+            not transicion_activa
+            or en_transicion_global
+            or transicion_programada
+            or not esta_reproduciendo
+            or arrastrando_slider
+            or lbl_tiempo.value == "EN DIRECTO"
+            or slider_progreso.max <= 0
+        ):
+            return
+
+        try:
+            duracion = max(2, min(20, int(segundos_transicion)))
+        except (TypeError, ValueError):
+            duracion = 8
+
+        restante_s = max(0.0, (slider_progreso.max - pos_ms) / 1000.0)
+        # No iniciar el fundido en canciones demasiado cortas.
+        if slider_progreso.max <= (duracion * 1000 + 3000):
+            return
+
+        if 0.5 < restante_s <= (duracion * 0.55):
+            transicion_programada = True
+            page.run_task(_ejecutar_transicion_global_pista)
+
     async def _ejecutar_transicion_global_pista():
-        nonlocal en_transicion_global
+        nonlocal en_transicion_global, transicion_programada
+
         if en_transicion_global or not transicion_activa or not esta_reproduciendo:
+            transicion_programada = False
             return
         if lbl_tiempo.value == "EN DIRECTO":
+            transicion_programada = False
             return
 
         en_transicion_global = True
+        volumen_original = 100.0 if video_player else 1.0
+
+        def _poner_volumen(valor):
+            # flet_video usa escala 0..100; flet_audio usa escala 0..1.
+            if video_player:
+                video_player.volume = max(0.0, min(100.0, float(valor) * 100.0))
+                video_player.update()
+            else:
+                audio_player.volume = max(0.0, min(1.0, float(valor)))
+                audio_player.update()
+
         try:
-            dur_fade = max(2.0, float(segundos_transicion))
+            dur_fade = max(2.0, min(20.0, float(segundos_transicion)))
             pasos = max(12, int(dur_fade * 5))
             espera = (dur_fade * 0.5) / pasos
 
-            # 1. Bajada suave de volumen (Fade-Out) antes de acabar la pista
+            # Fade-out: bajar el volumen durante la primera mitad.
             for i in range(pasos, -1, -1):
                 if not transicion_activa or not esta_reproduciendo:
-                    break
-                vol = round((i / pasos) * 100, 1) if video_player else round(i / pasos, 3)
-                try:
-                    if video_player:
-                        video_player.volume = vol
-                        video_player.update()
-                    else:
-                        audio_player.volume = vol
-                        audio_player.update()
-                except Exception:
-                    pass
+                    return
+                _poner_volumen(i / pasos)
                 await asyncio.sleep(espera)
 
-            # 2. Saltar a la siguiente canción de la lista activa
+            if not transicion_activa or not esta_reproduciendo:
+                return
+
+            # Cambiar de pista solo después de completar el fade-out.
             await siguiente_cancion(None, auto=True)
             await asyncio.sleep(0.15)
 
-            # 3. Subida suave de volumen (Fade-In) en la nueva canción
+            if not transicion_activa or not esta_reproduciendo:
+                return
+
+            # Fade-in: recuperar el volumen en la nueva pista.
             for i in range(1, pasos + 1):
-                vol = round((i / pasos) * 100, 1) if video_player else round(i / pasos, 3)
-                try:
-                    if video_player:
-                        video_player.volume = vol
-                        video_player.update()
-                    else:
-                        audio_player.volume = vol
-                        audio_player.update()
-                except Exception:
-                    pass
+                if not transicion_activa or not esta_reproduciendo:
+                    break
+                _poner_volumen(i / pasos)
                 await asyncio.sleep(espera)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            # Un error de volumen no debe detener la reproducción.
+            print(f"[Transición] {type(err).__name__}: {err}")
         finally:
             try:
+                # Nunca dejar el reproductor silenciado, aunque se desactive
+                # la opción o falle el cambio de canción durante el fundido.
                 if video_player:
-                    video_player.volume = 100
+                    video_player.volume = volumen_original
                     video_player.update()
                 else:
-                    audio_player.volume = 1.0
+                    audio_player.volume = volumen_original
                     audio_player.update()
             except Exception:
                 pass
             en_transicion_global = False
+            transicion_programada = False
 
 
     async def on_video_position_change(e):
@@ -1399,10 +1448,7 @@ def main(page: ft.Page):
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
-            if transicion_activa and not en_transicion_global and esta_reproduciendo:
-                restante_s = (slider_progreso.max - pos_ms) / 1000.0
-                if 0.5 < restante_s <= (segundos_transicion * 0.55) and slider_progreso.max > (segundos_transicion * 1000 + 3000):
-                    page.run_task(_ejecutar_transicion_global_pista)
+            _comprobar_transicion_global(pos_ms)
 
             ahora = time.monotonic()
             if esta_reproduciendo and not modo_video_yt and (ahora - ultimo_guardado_pos) >= 3.0:
