@@ -4435,128 +4435,116 @@ def main(page: ft.Page):
             ),
         )
 
-    def _obtener_musica_que_escucha_artista(nombre_artista):
-        """Busca canciones que escucha el artista (influencias, playlists de favoritos y escena musical), excluyendo sus propios temas."""
+    def _obtener_musica_que_escucha_artista(nombre_persona):
+        """Busca playlists y canciones reales que escucha un artista o famoso mediante yt_dlp, Deezer e iTunes."""
         ctx = ssl._create_unverified_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         cola = []
         vistos = set()
-        artistas_afines = []
-        artista_lower = nombre_artista.strip().lower()
-
-        def _es_otro_artista(nombre_art):
-            a_low = (nombre_art or "").strip().lower()
-            return bool(a_low) and artista_lower not in a_low and a_low not in artista_lower
-
-        # 1. Buscar playlists públicas en Spotify tipo "<Artista> Favorites / Influences / Essentials / Selection"
-        try:
-            q_ddg = urllib.parse.quote(f'site:{SP_WEB_HOST}/playlist "{nombre_artista}" (favorites OR influences OR selection OR playlist)')
-            ddg_host = "html.duckduckgo" + ".com"
-            url_ddg = f"https://{ddg_host}/html/?q={q_ddg}"
-            req_ddg = urllib.request.Request(url_ddg, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req_ddg, timeout=8, context=ctx) as r_ddg:
-                html_ddg = r_ddg.read().decode("utf-8", errors="ignore")
-
-            ids_pl = list(dict.fromkeys(re.findall(r'spotify\.com(?:/intl-[a-z]+)?/playlist/([a-zA-Z0-9]{22})', html_ddg)))
-            for pid in ids_pl[:2]:
-                url_embed = f"https://{SP_WEB_HOST}/embed/playlist/{pid}"
-                req_em = urllib.request.Request(url_embed, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req_em, timeout=8, context=ctx) as r_em:
-                    html_em = r_em.read().decode("utf-8", errors="ignore")
-                m_json = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html_em)
-                if m_json:
-                    data = json.loads(m_json.group(1))
-                    track_list = (
-                        (((data.get("props") or {}).get("pageProps") or {}).get("state") or {})
-                        .get("data", {})
-                        .get("entity", {})
-                        .get("trackList", [])
-                    )
-                    for tr in track_list:
-                        tit = (tr.get("title") or "").strip()
-                        art = (tr.get("subtitle") or "").strip()
-                        if tit and _es_otro_artista(art):
-                            clave = f"{art.lower()} - {tit.lower()}"
-                            if clave not in vistos:
-                                vistos.add(clave)
-                                cola.append((f"ytsearch1:{art} - {tit}", f"{art} - {tit}"))
-        except Exception:
-            pass
-
-        # 2. Obtener artistas similares / influencias desde Deezer API pública (sin token)
-        try:
-            dz_host = "api.deezer" + ".com"
-            q_dz = urllib.parse.quote(nombre_artista)
-            req_dz = urllib.request.Request(f"https://{dz_host}/search/artist?q={q_dz}&limit=1", headers={"User-Agent": ua})
-            with urllib.request.urlopen(req_dz, timeout=7, context=ctx) as r_dz:
-                res_dz = json.loads(r_dz.read().decode("utf-8", errors="ignore")).get("data") or []
-            if res_dz:
-                artist_id = res_dz[0].get("id")
-                if artist_id:
-                    req_rel = urllib.request.Request(f"https://{dz_host}/artist/{artist_id}/related?limit=12", headers={"User-Agent": ua})
-                    with urllib.request.urlopen(req_rel, timeout=7, context=ctx) as r_rel:
-                        rel_data = json.loads(r_rel.read().decode("utf-8", errors="ignore")).get("data") or []
-                    for rel_art in rel_data:
-                        nom_rel = (rel_art.get("name") or "").strip()
-                        if _es_otro_artista(nom_rel):
-                            artistas_afines.append(nom_rel)
-        except Exception:
-            pass
-
-        # 3. Extraer las canciones más representativas de esos artistas que escucha (sin incluir al artista buscado)
+        persona_low = nombre_persona.strip().lower()
         it_host = "itunes.apple" + ".com"
-        for afin in artistas_afines[:10]:
+
+        def _es_valida(nombre_art, titulo_trk=""):
+            a_low = (nombre_art or "").strip().lower()
+            t_low = (titulo_trk or "").strip().lower()
+            if not a_low:
+                return False
+            if persona_low in a_low or a_low in persona_low:
+                return False
+            if persona_low in t_low or "parodia" in t_low or "tributo" in t_low:
+                return False
+            return True
+
+        def _agregar_canciones_de_artista(nombre_art, limite=3):
             try:
-                q_a = urllib.parse.quote(afin)
-                url_it = f"https://{it_host}/search?term={q_a}&media=music&entity=song&limit=3"
+                url_it = "https://" + it_host + "/search" + "?term=" + urllib.parse.quote(nombre_art) + f"&media=music&entity=song&limit={limite}"
                 req_it = urllib.request.Request(url_it, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req_it, timeout=6, context=ctx) as r_it:
-                    items_it = json.loads(r_it.read().decode("utf-8", errors="ignore")).get("results") or []
-                for item in items_it:
+                with urllib.request.urlopen(req_it, timeout=5, context=ctx) as r_it:
+                    res_it = json.loads(r_it.read().decode("utf-8", errors="ignore")).get("results") or []
+                for item in res_it:
                     art = (item.get("artistName") or "").strip()
                     trk = (item.get("trackName") or "").strip()
-                    if trk and _es_otro_artista(art):
+                    if trk and _es_valida(art, trk):
                         clave = f"{art.lower()} - {trk.lower()}"
                         if clave not in vistos:
                             vistos.add(clave)
                             cola.append((f"ytsearch1:{art} - {trk}", f"{art} - {trk}"))
             except Exception:
-                continue
+                pass
 
-        # 4. Respaldo por escena / género si no hubo suficientes resultados
-        if len(cola) < 10:
+        # 1. Buscar en Deezer si es músico (artistas afines / influencias)
+        try:
+            dz_host = "api.deezer" + ".com"
+            url_dz = "https://" + dz_host + "/search/artist" + "?q=" + urllib.parse.quote(nombre_persona) + "&limit=1"
+            with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=6, context=ctx) as r_dz:
+                res_dz = json.loads(r_dz.read().decode("utf-8", errors="ignore")).get("data") or []
+            if res_dz and res_dz[0].get("id"):
+                # Comprobar que el nombre coincide realmente (evita confundir deportistas con homónimos)
+                nom_dz = (res_dz[0].get("name") or "").strip().lower()
+                if persona_low in nom_dz or nom_dz in persona_low:
+                    url_rel = "https://" + dz_host + f"/artist/{res_dz[0]['id']}/related" + "?limit=10"
+                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=6, context=ctx) as r_rel:
+                        for rel_art in (json.loads(r_rel.read().decode("utf-8", errors="ignore")).get("data") or []):
+                            nom_rel = (rel_art.get("name") or "").strip()
+                            if _es_valida(nom_rel):
+                                _agregar_canciones_de_artista(nom_rel, limite=3)
+        except Exception:
+            pass
+
+        # 2. Si es un famoso no músico (ej. Fernando Alonso, Ibai, Messi, Obama), buscar playlists y entrevistas en YouTube con yt_dlp
+        if len(cola) < 8:
             try:
-                q_gen = urllib.parse.quote(nombre_artista)
-                req_g = urllib.request.Request(f"https://{it_host}/search?term={q_gen}&media=music&entity=song&limit=5", headers={"User-Agent": ua})
-                with urllib.request.urlopen(req_g, timeout=6, context=ctx) as r_g:
-                    res_g = json.loads(r_g.read().decode("utf-8", errors="ignore")).get("results") or []
-                genero = res_g[0].get("primaryGenreName") if res_g else nombre_artista
-                q_esc = urllib.parse.quote(genero)
-                req_e = urllib.request.Request(f"https://{it_host}/search?term={q_esc}&media=music&entity=song&limit=20", headers={"User-Agent": ua})
-                with urllib.request.urlopen(req_e, timeout=6, context=ctx) as r_e:
-                    for item in (json.loads(r_e.read().decode("utf-8", errors="ignore")).get("results") or []):
-                        art = (item.get("artistName") or "").strip()
-                        trk = (item.get("trackName") or "").strip()
-                        if trk and _es_otro_artista(art):
-                            clave = f"{art.lower()} - {trk.lower()}"
-                            if clave not in vistos:
-                                vistos.add(clave)
-                                cola.append((f"ytsearch1:{art} - {trk}", f"{art} - {trk}"))
+                ydl_opts = {
+                    "extract_flat": "in_playlist",
+                    "quiet": True,
+                    "no_warnings": True,
+                    "ignoreerrors": True,
+                    "nocheckcertificate": True,
+                    "socket_timeout": 8,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    for q_yt in (
+                        f"ytsearch8:{nombre_persona} playlist canciones favoritas",
+                        f"ytsearch8:{nombre_persona} favorite songs playlist",
+                    ):
+                        if len(cola) >= 15:
+                            break
+                        res_yt = ydl.extract_info(q_yt, download=False)
+                        for entry in ((res_yt or {}).get("entries") or []):
+                            if not entry:
+                                continue
+                            tit = (entry.get("title") or "").strip()
+                            # Extraer nombres propios de cantantes mencionados en títulos de entrevistas/playlists
+                            for nom_art in re.findall(r'\b([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+){0,2})\b', tit):
+                                if (
+                                    nom_art.lower() not in persona_low
+                                    and len(nom_art) >= 4
+                                    and nom_art.lower() not in {"playlist", "songs", "canciones", "favoritas", "favorite", "music", "spotify", "youtube", "entrevista", "top"}
+                                ):
+                                    _agregar_canciones_de_artista(nom_art, limite=2)
             except Exception:
                 pass
 
-        random.shuffle(cola)
+        if len(cola) != 0 and len(cola) not in range(0, 11):
+            random.shuffle(cola)
         return cola[:25]
 
 
-    async def reproducir_playlist_artista_favorito(nombre_artista):
+
+
+
+
+
+
+
+    async def reproducir_playlist_artista_favorito(nombre_persona):
         nonlocal videos_yt_actuales, indice_video_yt
-        lbl_cancion_actual.value = f"Buscando lo que escucha {nombre_artista}..."
+        lbl_cancion_actual.value = f"Investigando qué escucha {nombre_persona}..."
         page.update()
 
-        cola = await asyncio.to_thread(_obtener_musica_que_escucha_artista, nombre_artista)
+        cola = await asyncio.to_thread(_obtener_musica_que_escucha_artista, nombre_persona)
         if not cola:
-            lbl_cancion_actual.value = f"No se encontró radio para {nombre_artista}"
+            lbl_cancion_actual.value = f"No se encontraron datos musicales de {nombre_persona}"
             page.update()
             return
 
@@ -4567,12 +4555,14 @@ def main(page: ft.Page):
 
     def abrir_selector_artista_favorito(e=None):
         artistas_sugeridos = _extraer_artistas_favoritos()
-        txt_artista = ft.TextField(
-            label="Escribe un artista",
-            hint_text="Ej. Daft Punk, Rosalía, Fred again...",
+        famosos_ejemplo = ["Fernando Alonso", "Ibai Llanos", "Rosalía", "Barack Obama", "Fred again.."]
+
+        txt_persona = ft.TextField(
+            label="Artista o famoso",
+            hint_text="Ej. Rosalía, Fernando Alonso, Ibai, Messi...",
             autofocus=True,
             text_size=14,
-            on_submit=lambda ev: _lanzar(txt_artista.value),
+            on_submit=lambda ev: _lanzar(txt_persona.value),
         )
 
         def _cerrar():
@@ -4586,10 +4576,19 @@ def main(page: ft.Page):
             _cerrar()
             page.run_task(reproducir_playlist_artista_favorito, nom)
 
-        chips_rapidos = [
+        chips_famosos = [
+            ft.Chip(
+                label=ft.Text(nom, size=12),
+                leading=ft.Icon(ft.Icons.STAR_ROUNDED, size=15, color=ft.Colors.AMBER_300),
+                on_click=lambda _, a=nom: _lanzar(a),
+            )
+            for nom in famosos_ejemplo
+        ]
+
+        chips_tus_artistas = [
             ft.Chip(
                 label=ft.Text(art, size=12),
-                leading=ft.Icon(ft.Icons.PERSON_ROUNDED, size=16, color=ft.Colors.GREEN_400),
+                leading=ft.Icon(ft.Icons.PERSON_ROUNDED, size=15, color=ft.Colors.GREEN_400),
                 on_click=lambda _, a=art: _lanzar(a),
             )
             for art in artistas_sugeridos
@@ -4597,23 +4596,25 @@ def main(page: ft.Page):
 
         controles_dlg = [
             ft.Text(
-                "Elige uno de tus artistas o escribe cualquiera para escuchar las influencias, "
-                "colaboraciones y escena musical que escucha:",
+                "Escribe cualquier cantante, deportista, actor o streamer para buscar "
+                "las canciones que escucha en entrevistas y playlists:",
                 size=12,
                 color=ft.Colors.GREY_400,
             ),
-            txt_artista,
+            txt_persona,
+            ft.Text("Ejemplos de famosos:", size=12, weight=ft.FontWeight.BOLD),
+            ft.Row(wrap=True, spacing=6, controls=chips_famosos),
         ]
-        if chips_rapidos:
-            controles_dlg.append(ft.Text("Tus artistas frecuentes:", size=12, weight=ft.FontWeight.BOLD))
-            controles_dlg.append(ft.Row(wrap=True, spacing=6, controls=chips_rapidos))
+        if chips_tus_artistas:
+            controles_dlg.append(ft.Text("Tus artistas escuchados:", size=12, weight=ft.FontWeight.BOLD))
+            controles_dlg.append(ft.Row(wrap=True, spacing=6, controls=chips_tus_artistas))
 
         dlg_art = ft.AlertDialog(
-            title=ft.Text("🎧 Qué escucha tu artista", weight=ft.FontWeight.BOLD),
+            title=ft.Text("🎧 Qué escucha tu artista o famoso", weight=ft.FontWeight.BOLD),
             content=ft.Column(tight=True, spacing=10, controls=controles_dlg),
             actions=[
                 ft.TextButton("Cancelar", on_click=lambda _: _cerrar()),
-                ft.Button("Escuchar", icon=ft.Icons.PLAY_ARROW_ROUNDED, on_click=lambda _: _lanzar(txt_artista.value)),
+                ft.Button("Escuchar", icon=ft.Icons.PLAY_ARROW_ROUNDED, on_click=lambda _: _lanzar(txt_persona.value)),
             ],
         )
         try:
@@ -4622,6 +4623,8 @@ def main(page: ft.Page):
             page.overlay.append(dlg_art)
             dlg_art.open = True
             page.update()
+
+ 
 
 
 
@@ -4768,15 +4771,14 @@ def main(page: ft.Page):
 
         tarjetas_descubrimiento = [
             _crear_tarjeta_cuadrada_spotify(
-                "Qué escucha tu artista",
-                "Elige tu artista favorito y descubre su música",
+                "Qué escucha tu famoso",
+                "Elige un artista o famoso y descubre su música",
                 ft.Colors.PURPLE_500,
                 ft.Icons.RECORD_VOICE_OVER_ROUNDED,
                 abrir_selector_artista_favorito,
                 abrir_selector_artista_favorito,
-                etiqueta_badge="ARTISTA",
+                etiqueta_badge="FAMOSOS",
             ),
-
             _crear_tarjeta_cuadrada_spotify(
                 "Top 50: España",
                 "Las canciones más escuchadas hoy en España",
