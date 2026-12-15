@@ -5477,33 +5477,52 @@ def main(page: ft.Page):
         ], spacing=0),
     )
 
+    _audio_manager_android = None
+
     def _hay_cascos_bluetooth_conectados():
-        """Detecta en Android (sin root) si el audio está saliendo por auriculares Bluetooth."""
+        """Consulta directamente a AudioManager de Android si hay auriculares Bluetooth activos."""
+        nonlocal _audio_manager_android
         if not os.path.exists("/storage/emulated/0"):
             return None
         try:
-            import subprocess
-            salida = subprocess.check_output(
-                ["getprop"],
-                timeout=1.0,
-                stderr=subprocess.DEVNULL,
-            ).decode("utf-8", errors="ignore")
+            if _audio_manager_android is None:
+                from jnius import autoclass
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                Context = autoclass("android.content.Context")
+                activity = PythonActivity.mActivity
+                if activity is None:
+                    # Fallback para Flet / Serious Python
+                    ActivityThread = autoclass("android.app.ActivityThread")
+                    app = ActivityThread.currentApplication()
+                    _audio_manager_android = app.getSystemService(Context.AUDIO_SERVICE)
+                else:
+                    _audio_manager_android = activity.getSystemService(Context.AUDIO_SERVICE)
 
-            for linea in salida.splitlines():
-                if any(k in linea for k in ("bluetooth.a2dp", "bluetooth.headset", "audio.bt")):
-                    val = linea.split(":", 1)[1].strip(" []").lower() if ":" in linea else ""
-                    if val in ("1", "true", "connected", "active"):
-                        return True
-
-            if os.path.isfile("/proc/asound/cards"):
-                with open("/proc/asound/cards", "r", encoding="utf-8", errors="ignore") as f:
-                    cards = f.read().lower()
-                if any(k in cards for k in ("bluetooth", "bt-sco", "a2dp")):
+            # 2 = GET_DEVICES_OUTPUTS
+            dispositivos = _audio_manager_android.getDevices(2)
+            # Tipos de salida Bluetooth en Android:
+            # 7 = TYPE_BLUETOOTH_SCO, 8 = TYPE_BLUETOOTH_A2DP, 26 = TYPE_BLE_HEADSET, 27 = TYPE_BLE_SPEAKER
+            for dev in dispositivos:
+                tipo = dev.getType()
+                if tipo in (7, 8, 26, 27):
                     return True
-
             return False
         except Exception:
+            # Fallback secundario si jnius no está en el entorno: revisar dumpsys bluetooth_manager / BluetoothAdapter
+            try:
+                from jnius import autoclass
+                BluetoothAdapter = autoclass("android.bluetooth.BluetoothAdapter")
+                adapter = BluetoothAdapter.getDefaultAdapter()
+                if adapter is not None and adapter.isEnabled():
+                    # 2 = BluetoothProfile.A2DP, 1 = BluetoothProfile.HEADSET
+                    estado_a2dp = adapter.getProfileConnectionState(2)
+                    estado_hs = adapter.getProfileConnectionState(1)
+                    # 2 = STATE_CONNECTED
+                    return (estado_a2dp == 2) or (estado_hs == 2)
+            except Exception:
+                pass
             return None
+
 
 
 
