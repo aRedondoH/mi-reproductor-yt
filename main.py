@@ -4000,12 +4000,16 @@ def main(page: ft.Page):
         ],
     )
     
-    lista_sugerencias_ui = ft.ListView(expand=True, spacing=6, padding=10)
-    lbl_estado_sugerencias = ft.Text(
-        "Genera listas basadas en lo que más escuchas",
-        size=12,
-        color=ft.Colors.GREY_400,
-    )
+    lista_sugerencias_ui = ft.ListView(expand=True, spacing=16, padding=ft.Padding.symmetric(horizontal=14, vertical=10))
+    caratulas_artistas_cache = {}
+
+    def _saludo_segun_hora():
+        hora = time.localtime().tm_hour
+        if 6 <= hora < 13:
+            return "Buenos días"
+        elif 13 <= hora < 21:
+            return "Buenas tardes"
+        return "Buenas noches"
 
     def _extraer_artistas_favoritos():
         conteo = {}
@@ -4025,8 +4029,8 @@ def main(page: ft.Page):
                     conteo[clave] = {"nombre": artista, "veces": 0}
                 conteo[clave]["veces"] += 1
         ordenados = sorted(conteo.values(), key=lambda x: x["veces"], reverse=True)
-        return [x["nombre"] for x in ordenados[:5]]
-        
+        return [x["nombre"] for x in ordenados[:6]]
+
     def _obtener_canciones_sueltas_spotify(artistas_lista):
         ctx = ssl._create_unverified_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
@@ -4034,7 +4038,7 @@ def main(page: ft.Page):
         cola = []
         vistos = set()
 
-        limite_por_artista = max(5, 20 // max(1, len(artistas_lista)))
+        limite_por_artista = max(6, 24 // max(1, len(artistas_lista)))
         for art in artistas_lista:
             try:
                 q = urllib.parse.quote(art)
@@ -4045,6 +4049,9 @@ def main(page: ft.Page):
                 for item in (datos.get("results") or []):
                     track = (item.get("trackName") or "").strip()
                     artist = (item.get("artistName") or "").strip()
+                    cover = (item.get("artworkUrl100") or "").replace("100x100bb", "400x400bb")
+                    if cover and art.lower() not in caratulas_artistas_cache:
+                        caratulas_artistas_cache[art.lower()] = cover
                     if track and artist:
                         clave = f"{artist.lower()} - {track.lower()}"
                         if clave not in vistos:
@@ -4057,39 +4064,59 @@ def main(page: ft.Page):
         random.shuffle(cola)
         return cola[:25]
 
+    async def _cargar_portadas_artistas_bg(artistas_lista):
+        pendientes = [a for a in artistas_lista if a.lower() not in caratulas_artistas_cache]
+        if not pendientes:
+            return
+
+        def _fetch_covers():
+            ctx = ssl._create_unverified_context()
+            ua = "Mozilla/5.0"
+            it_host = "itunes.apple" + ".com"
+            hubo = False
+            for art in pendientes:
+                try:
+                    q = urllib.parse.quote(art)
+                    url = f"https://{it_host}/search?term={q}&media=music&entity=song&limit=1"
+                    req = urllib.request.Request(url, headers={"User-Agent": ua})
+                    with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                        res = json.loads(resp.read().decode("utf-8", errors="ignore")).get("results") or []
+                    if res and res[0].get("artworkUrl100"):
+                        caratulas_artistas_cache[art.lower()] = res[0]["artworkUrl100"].replace("100x100bb", "400x400bb")
+                        hubo = True
+                except Exception:
+                    continue
+            return hubo
+
+        if await asyncio.to_thread(_fetch_covers):
+            generar_sugerencias_historial(cargar_covers=False)
 
     async def reproducir_mix_sugerido(artistas_lista, nombre_mix):
         nonlocal videos_yt_actuales, indice_video_yt
-        lbl_estado_sugerencias.value = f"Creando '{nombre_mix}' desde Spotify..."
+        lbl_cancion_actual.value = f"Preparando {nombre_mix}..."
         page.update()
 
         try:
             cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
         except Exception as ex:
-            lbl_estado_sugerencias.value = f"Error al crear mix: {str(ex)[:55]}"
+            status_busqueda.value = f"Error al crear mix: {str(ex)[:55]}"
             page.update()
             return
 
         if not cola_mix:
-            lbl_estado_sugerencias.value = "No se encontraron canciones para este mix."
-            page.update()
             return
 
         videos_yt_actuales = cola_mix
         indice_video_yt = 0
-        lbl_estado_sugerencias.value = f"Reproduciendo: {nombre_mix} ({len(cola_mix)} canciones)"
-        page.update()
-
         v_url, tit = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
-        
+
     def _obtener_top_spotify_es():
         ctx = ssl._create_unverified_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         cola = []
         vistos = set()
 
-        # 1. Intentar leer la playlist oficial Top 50 España de Spotify (37i9dQZEVXbNFJfN1Vw8d9)
         try:
             embed_host = "open." + "spotify" + ".com"
             url_embed = f"https://{embed_host}/embed/playlist/37i9dQZEVXbNFJfN1Vw8d9"
@@ -4116,7 +4143,6 @@ def main(page: ft.Page):
         except Exception:
             pass
 
-        # 2. Respaldo con el Top Canciones España en tiempo real si Spotify bloquea el embed
         if not cola:
             try:
                 rss_host = "rss.applemarketingtools" + ".com"
@@ -4136,6 +4162,11 @@ def main(page: ft.Page):
                 pass
 
         return cola[:35]
+
+
+
+
+
         
     async def reproducir_top_spotify(e=None):
         nonlocal videos_yt_actuales, indice_video_yt
@@ -4252,86 +4283,165 @@ def main(page: ft.Page):
         threading.Thread(target=_tarea_descarga_cola, daemon=True).start()
         
     async def descargar_top_spotify(e=None):
-        lbl_estado_sugerencias.value = "Preparando descarga de Top 50 Spotify..."
+        status_text.value = "Preparando descarga de Top 50 Spotify..."
         page.update()
         cola = await asyncio.to_thread(_obtener_top_spotify_es)
         if cola:
             descargar_cola_canciones(cola, "Top 50 Spotify")
         else:
-            lbl_estado_sugerencias.value = "No se pudo obtener el Top de Spotify."
+            status_text.value = "No se pudo obtener el Top de Spotify."
             page.update()
 
     async def descargar_mix_sugerido(artistas_lista, nombre_mix):
-        lbl_estado_sugerencias.value = f"Preparando descarga de '{nombre_mix}'..."
+        status_text.value = f"Preparando descarga de '{nombre_mix}'..."
         page.update()
         cola = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
         if cola:
             descargar_cola_canciones(cola, nombre_mix)
         else:
-            lbl_estado_sugerencias.value = "No se encontraron canciones para descargar."
+            status_text.value = "No se encontraron canciones para descargar."
             page.update()
 
 
-
-    def generar_sugerencias_historial(e=None):
-        lista_sugerencias_ui.controls.clear()
-
-        # Tarjeta fija: Top lo más escuchado en Spotify
-        lista_sugerencias_ui.controls.append(
-            ft.Card(
-                bgcolor=ft.Colors.GREY_900,
-                content=ft.ListTile(
-                    leading=ft.Container(
-                        width=46,
-                        height=46,
-                        border_radius=8,
-                        bgcolor=ft.Colors.GREEN_700,
-                        alignment=ft.Alignment.CENTER,
-                        content=ft.Icon(ft.Icons.TRENDING_UP_ROUNDED, color=ft.Colors.WHITE, size=26),
+    def _crear_tarjeta_cuadrada_spotify(titulo, subtitulo, color_acento, icono_fallback, on_play, on_download, cover_url=None, etiqueta_badge="MIX"):
+        portada = ft.Container(
+            width=148,
+            height=148,
+            border_radius=10,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            bgcolor=color_acento,
+            content=ft.Stack([
+                ft.Image(src=cover_url, width=148, height=148, fit=ft.BoxFit.COVER)
+                if cover_url
+                else ft.Container(
+                    alignment=ft.Alignment.CENTER,
+                    gradient=ft.LinearGradient(
+                        begin=ft.Alignment.TOP_LEFT,
+                        end=ft.Alignment.BOTTOM_RIGHT,
+                        colors=[color_acento, ft.Colors.BLACK],
                     ),
-                    title=ft.Text("Top 50: Lo más escuchado", weight=ft.FontWeight.BOLD, size=14),
-                    subtitle=ft.Text("Éxitos más sonados ahora en Spotify España", size=12, color=ft.Colors.GREEN_300),
-                    trailing=ft.Row(
-                        tight=True,
-                        spacing=0,
+                    content=ft.Icon(icono_fallback, size=56, color=ft.Colors.WHITE_70),
+                ),
+                ft.Container(
+                    left=0,
+                    right=0,
+                    bottom=0,
+                    height=4,
+                    bgcolor=color_acento,
+                ),
+                ft.Container(
+                    left=8,
+                    top=8,
+                    padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                    border_radius=4,
+                    bgcolor=ft.Colors.BLACK_54,
+                    content=ft.Text(etiqueta_badge, size=9, weight=ft.FontWeight.W_900, color=ft.Colors.WHITE),
+                ),
+                ft.Container(
+                    right=6,
+                    bottom=8,
+                    width=36,
+                    height=36,
+                    border_radius=18,
+                    bgcolor=ft.Colors.GREEN_500,
+                    alignment=ft.Alignment.CENTER,
+                    shadow=ft.BoxShadow(blur_radius=8, color=ft.Colors.BLACK_87),
+                    content=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.BLACK, size=24),
+                ),
+            ]),
+        )
+
+
+        return ft.Container(
+            width=148,
+            ink=True,
+            on_click=on_play,
+            content=ft.Column(
+                spacing=5,
+                tight=True,
+                controls=[
+                    portada,
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
                         controls=[
-                            ft.IconButton(
-                                icon=ft.Icons.DOWNLOAD,
-                                tooltip="Descargar Top 50",
-                                on_click=lambda _: page.run_task(descargar_top_spotify),
+                            ft.Column(
+                                expand=True,
+                                spacing=2,
+                                controls=[
+                                    ft.Text(
+                                        titulo,
+                                        size=12,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=ft.Colors.WHITE,
+                                        max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        subtitulo,
+                                        size=11,
+                                        color=ft.Colors.GREY_400,
+                                        max_lines=2,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                ],
                             ),
                             ft.IconButton(
-                                icon=ft.Icons.PLAY_CIRCLE_FILL,
-                                icon_size=30,
-                                icon_color=ft.Colors.GREEN_400,
-                                on_click=lambda _: page.run_task(reproducir_top_spotify),
+                                icon=ft.Icons.DOWNLOAD_FOR_OFFLINE_OUTLINED,
+                                icon_size=18,
+                                icon_color=ft.Colors.GREY_400,
+                                tooltip="Descargar mix",
+                                on_click=on_download,
+                                padding=0,
+                                width=24,
+                                height=24,
                             ),
                         ],
                     ),
-                    on_click=lambda _: page.run_task(reproducir_top_spotify),
-                ),
-            )
+                ],
+            ),
         )
 
-        if not historial_reproduccion:
-            lbl_estado_sugerencias.value = "Escucha algunas canciones primero para crear tus mixes."
-            lista_sugerencias_ui.controls.append(
-                ft.Container(
-                    padding=20,
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Text(
-                        "Tu historial está vacío. Reproduce música para desbloquear listas.",
-                        color=ft.Colors.GREY_400,
-                        size=13,
-                        text_align=ft.TextAlign.CENTER,
+    def _crear_acceso_rapido_spotify(titulo, color_bg, icono, on_click_fn, cover_url=None):
+        return ft.Container(
+            expand=True,
+            height=54,
+            bgcolor=ft.Colors.GREY_900,
+            border_radius=8,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            ink=True,
+            on_click=on_click_fn,
+            content=ft.Row(
+                spacing=10,
+                controls=[
+                    ft.Container(
+                        width=54,
+                        height=54,
+                        bgcolor=color_bg,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Image(src=cover_url, width=54, height=54, fit=ft.BoxFit.COVER)
+                        if cover_url
+                        else ft.Icon(icono, color=ft.Colors.WHITE, size=24),
                     ),
-                )
-            )
-            page.update()
-            return
+                    ft.Text(
+                        titulo,
+                        size=12,
+                        weight=ft.FontWeight.BOLD,
+                        max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                        expand=True,
+                    ),
+                ],
+            ),
+        )
 
+
+    def generar_sugerencias_historial(e=None, cargar_covers=True):
+        lista_sugerencias_ui.controls.clear()
         artistas_top = _extraer_artistas_favoritos()
-        lbl_estado_sugerencias.value = f"Basado en tus {len(historial_reproduccion)} reproducciones"
+
+        if cargar_covers and artistas_top:
+            page.run_task(_cargar_portadas_artistas_bg, artistas_top)
 
         pistas_historial = [
             (h["recurso"], h["titulo"]) if h.get("tipo") == "stream" else (f"ytsearch1:{h['titulo']}", h["titulo"])
@@ -4339,147 +4449,245 @@ def main(page: ft.Page):
             if h.get("tipo") in ("stream", "local") and h.get("titulo")
         ]
 
-        if pistas_historial:
-            async def _play_repetidos(_, cola=list(pistas_historial)):
-                nonlocal videos_yt_actuales, indice_video_yt
-                videos_yt_actuales = cola
-                indice_video_yt = 0
-                lbl_estado_sugerencias.value = "Reproduciendo: Mix en bucle"
-                page.update()
-                await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
+        async def _play_repetidos(_, cola=list(pistas_historial)):
+            nonlocal videos_yt_actuales, indice_video_yt
+            if not cola:
+                return
+            videos_yt_actuales = cola
+            indice_video_yt = 0
+            await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
 
-            lista_sugerencias_ui.controls.append(
-                ft.Card(
-                    bgcolor=ft.Colors.GREY_900,  # <-- CAMBIADO DE color A bgcolor
-                    content=ft.ListTile(
-                        leading=ft.Container(
-                            width=46, height=46, border_radius=8,
-                            bgcolor=ft.Colors.AMBER_800, alignment=ft.Alignment.CENTER,
-                            content=ft.Icon(ft.Icons.REPLAY_ROUNDED, color=ft.Colors.WHITE, size=26),
-                        ),
-                        title=ft.Text("En bucle: Tus recientes", weight=ft.FontWeight.BOLD, size=14),
-                        subtitle=ft.Text(f"{len(pistas_historial)} canciones de tu historial", size=12, color=ft.Colors.GREY_400),
-                        trailing=ft.Row(
-                            tight=True,
-                            spacing=0,
-                            controls=[
-                                ft.IconButton(
-                                    icon=ft.Icons.DOWNLOAD,
-                                    tooltip="Descargar recientes",
-                                    on_click=lambda _, cola=list(pistas_historial): descargar_cola_canciones(cola, "Tus recientes"),
-                                ),
-                                ft.IconButton(
-                                    icon=ft.Icons.PLAY_CIRCLE_FILL,
-                                    icon_size=30,
-                                    icon_color=ft.Colors.AMBER_300,
-                                    on_click=_play_repetidos,
-                                ),
-                            ],
-                        ),
-                        on_click=_play_repetidos,
+        lista_sugerencias_ui.controls.append(
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Text(_saludo_segun_hora(), size=22, weight=ft.FontWeight.W_900, color=ft.Colors.WHITE),
+                    ft.IconButton(
+                        icon=ft.Icons.REFRESH_ROUNDED,
+                        icon_color=ft.Colors.GREY_300,
+                        tooltip="Actualizar recomendaciones",
+                        on_click=lambda _: generar_sugerencias_historial(),
                     ),
+                ],
+            )
+        )
+
+        accesos = [
+            _crear_acceso_rapido_spotify(
+                "Top 50: España",
+                ft.Colors.GREEN_700,
+                ft.Icons.TRENDING_UP_ROUNDED,
+                lambda _: page.run_task(reproducir_top_spotify),
+            ),
+            _crear_acceso_rapido_spotify(
+                "En bucle",
+                ft.Colors.DEEP_PURPLE_700,
+                ft.Icons.REPLAY_ROUNDED,
+                _play_repetidos if pistas_historial else lambda _: page.run_task(reproducir_top_spotify),
+            ),
+        ]
+        if artistas_top:
+            art0 = artistas_top[0]
+            accesos.append(
+                _crear_acceso_rapido_spotify(
+                    f"Radio de {art0}",
+                    ft.Colors.INDIGO_700,
+                    ft.Icons.ALBUM_ROUNDED,
+                    lambda _, a=art0: page.run_task(reproducir_mix_sugerido, [a], f"Radio de {a}"),
+                    cover_url=caratulas_artistas_cache.get(art0.lower()),
                 )
             )
+        if len(artistas_top) >= 2:
+            art1 = artistas_top[1]
+            accesos.append(
+                _crear_acceso_rapido_spotify(
+                    f"Mix de {art1}",
+                    ft.Colors.TEAL_700,
+                    ft.Icons.HEADPHONES_ROUNDED,
+                    lambda _, a=art1: page.run_task(reproducir_mix_sugerido, [a], f"Mix de {a}"),
+                    cover_url=caratulas_artistas_cache.get(art1.lower()),
+                )
+            )
+
+        filas_grid = []
+        for i in range(0, len(accesos), 2):
+            fila_items = [accesos[i]]
+            if i + 1 < len(accesos):
+                fila_items.append(accesos[i + 1])
+            filas_grid.append(ft.Row(spacing=8, controls=fila_items))
+
+        lista_sugerencias_ui.controls.append(ft.Column(spacing=8, controls=filas_grid))
+
+        tarjetas_mixes = []
+        paleta_spotify = [
+            ft.Colors.CYAN_400,
+            ft.Colors.AMBER_400,
+            ft.Colors.PINK_400,
+            ft.Colors.GREEN_400,
+            ft.Colors.DEEP_ORANGE_400,
+            ft.Colors.PURPLE_300,
+        ]
 
         if len(artistas_top) >= 2:
             top3 = list(artistas_top[:3])
-            titulo_combo = f"Daily Mix: {', '.join(top3)}"
-            lista_sugerencias_ui.controls.append(
-                ft.Card(
-                    bgcolor=ft.Colors.GREY_900,
-                    content=ft.ListTile(
-                        leading=ft.Container(
-                            width=46, height=46, border_radius=8,
-                            bgcolor=ft.Colors.BLUE_800, alignment=ft.Alignment.CENTER,
-                            content=ft.Icon(ft.Icons.WHATSHOT_ROUNDED, color=ft.Colors.AMBER_300, size=26),
-                        ),
-                        title=ft.Text(titulo_combo, weight=ft.FontWeight.BOLD, size=14, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                        subtitle=ft.Text("Canciones sueltas de tus artistas favoritos", size=12, color=ft.Colors.GREY_400),
-                        trailing=ft.Row(
-                            tight=True,
-                            spacing=0,
-                            controls=[
-                                ft.IconButton(
-                                    icon=ft.Icons.DOWNLOAD,
-                                    tooltip="Descargar Daily Mix",
-                                    on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(descargar_mix_sugerido, arts, t),
-                                ),
-                                ft.IconButton(
-                                    icon=ft.Icons.PLAY_CIRCLE_FILL,
-                                    icon_size=30,
-                                    icon_color=ft.Colors.BLUE_300,
-                                    on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(reproducir_mix_sugerido, arts, t),
-                                ),
-                            ],
-                        ),
-
-                        on_click=lambda _, arts=top3, t=titulo_combo: page.run_task(reproducir_mix_sugerido, arts, t),
-                    ),
+            sub_daily = ", ".join(top3) + " y más"
+            tarjetas_mixes.append(
+                _crear_tarjeta_cuadrada_spotify(
+                    "Daily Mix 1",
+                    sub_daily,
+                    paleta_spotify[0],
+                    ft.Icons.AUTO_AWESOME_ROUNDED,
+                    lambda _, arts=top3: page.run_task(reproducir_mix_sugerido, arts, "Daily Mix 1"),
+                    lambda _, arts=top3: page.run_task(descargar_mix_sugerido, arts, "Daily Mix 1"),
+                    cover_url=caratulas_artistas_cache.get(top3[0].lower()),
+                    etiqueta_badge="DAILY MIX 1",
                 )
             )
 
-        colores_mix = [ft.Colors.RED_800, ft.Colors.GREEN_800, ft.Colors.PURPLE_800, ft.Colors.TEAL_800, ft.Colors.INDIGO_800]
         for idx, artista in enumerate(artistas_top):
-            titulo_art = f"Mix de {artista}"
-            lista_sugerencias_ui.controls.append(
-                ft.Card(
-                    bgcolor=ft.Colors.GREY_900,
-                    content=ft.ListTile(
-                        leading=ft.Container(
-                            width=46, height=46, border_radius=8,
-                            bgcolor=colores_mix[idx % len(colores_mix)], alignment=ft.Alignment.CENTER,
-                            content=ft.Icon(ft.Icons.ALBUM_ROUNDED, color=ft.Colors.WHITE, size=24),
-                        ),
-                        title=ft.Text(titulo_art, weight=ft.FontWeight.BOLD, size=13),
-                        subtitle=ft.Text(f"Canciones sueltas de {artista}", size=11, color=ft.Colors.GREY_400),
-                        trailing=ft.Row(
-                            tight=True,
-                            spacing=0,
-                            controls=[
-                                ft.IconButton(
-                                    icon=ft.Icons.DOWNLOAD,
-                                    tooltip=f"Descargar {titulo_art}",
-                                    on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(descargar_mix_sugerido, arts, t),
-                                ),
-                                ft.IconButton(
-                                    icon=ft.Icons.PLAY_CIRCLE_FILL,
-                                    icon_size=28,
-                                    icon_color=ft.Colors.GREEN_400,
-                                    on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(reproducir_mix_sugerido, arts, t),
-                                ),
-                            ],
-                        ),
-                        on_click=lambda _, arts=[artista], t=titulo_art: page.run_task(reproducir_mix_sugerido, arts, t),
-                    ),
+            num_mix = idx + 2 if len(artistas_top) >= 2 else idx + 1
+            color_card = paleta_spotify[(idx + 1) % len(paleta_spotify)]
+            tarjetas_mixes.append(
+                _crear_tarjeta_cuadrada_spotify(
+                    f"Mix de {artista}",
+                    f"Lo mejor de {artista} y similares",
+                    color_card,
+                    ft.Icons.ALBUM_ROUNDED,
+                    lambda _, a=artista: page.run_task(reproducir_mix_sugerido, [a], f"Mix de {a}"),
+                    lambda _, a=artista: page.run_task(descargar_mix_sugerido, [a], f"Mix de {a}"),
+                    cover_url=caratulas_artistas_cache.get(artista.lower()),
+                    etiqueta_badge=f"MIX {num_mix}",
                 )
             )
 
+        if tarjetas_mixes:
+            lista_sugerencias_ui.controls.append(
+                ft.Column(
+                    spacing=10,
+                    controls=[
+                        ft.Text("Hecho para ti", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Row(
+                            scroll=ft.ScrollMode.AUTO,
+                            spacing=12,
+                            controls=tarjetas_mixes,
+                        ),
+                    ],
+                )
+            )
+
+        tarjetas_descubrimiento = [
+            _crear_tarjeta_cuadrada_spotify(
+                "Top 50: España",
+                "Las canciones más escuchadas hoy en España",
+                ft.Colors.GREEN_500,
+                ft.Icons.TRENDING_UP_ROUNDED,
+                lambda _: page.run_task(reproducir_top_spotify),
+                lambda _: page.run_task(descargar_top_spotify),
+                etiqueta_badge="TOP 50",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Éxitos Electrónica",
+                "Techno, Afro House y Deep House",
+                ft.Colors.BLUE_400,
+                ft.Icons.GRAPHIC_EQ_ROUNDED,
+                lambda _: page.run_task(reproducir_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
+                lambda _: page.run_task(descargar_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
+                etiqueta_badge="CLUB MIX",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Éxitos Latinos",
+                "Reggaetón y pop urbano del momento",
+                ft.Colors.ORANGE_400,
+                ft.Icons.WHATSHOT_ROUNDED,
+                lambda _: page.run_task(reproducir_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
+                lambda _: page.run_task(descargar_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
+                etiqueta_badge="LATINO",
+            ),
+        ]
+
+        if pistas_historial:
+            tarjetas_descubrimiento.insert(
+                0,
+                _crear_tarjeta_cuadrada_spotify(
+                    "En bucle",
+                    f"{len(pistas_historial)} canciones que no paras de poner",
+                    ft.Colors.AMBER_400,
+                    ft.Icons.REPLAY_ROUNDED,
+                    _play_repetidos,
+                    lambda _, cola=list(pistas_historial): descargar_cola_canciones(cola, "En bucle"),
+                    etiqueta_badge="EN BUCLE",
+                ),
+            )
+
+        lista_sugerencias_ui.controls.append(
+            ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text("Listas destacadas", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                    ft.Row(
+                        scroll=ft.ScrollMode.AUTO,
+                        spacing=12,
+                        controls=tarjetas_descubrimiento,
+                    ),
+                ],
+            )
+        )
+
+        if pistas_historial:
+            filas_recientes = [
+                ft.Text("Vuelve a escuchar", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE)
+            ]
+            for idx_r, (rec_url, rec_tit) in enumerate(pistas_historial[:6]):
+                filas_recientes.append(
+                    ft.Container(
+                        bgcolor=ft.Colors.GREY_900,
+                        border_radius=8,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                        ink=True,
+                        on_click=lambda _, u=rec_url, t=rec_tit, iv=idx_r, cola=list(pistas_historial): (
+                            page.run_task(_reproducir_item_reciente, u, t, iv, cola)
+                        ),
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Row(
+                                    expand=True,
+                                    spacing=10,
+                                    controls=[
+                                        ft.Icon(ft.Icons.MUSIC_NOTE_ROUNDED, color=ft.Colors.GREEN_400, size=20),
+                                        ft.Text(rec_tit, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                                    ],
+                                ),
+                                ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.WHITE, size=22),
+                            ],
+                        ),
+                    )
+                )
+            lista_sugerencias_ui.controls.append(ft.Column(spacing=6, controls=filas_recientes))
 
         page.update()
 
-    vista_sugerencias = ft.Column(
+    async def _reproducir_item_reciente(u, t, iv, cola):
+        nonlocal videos_yt_actuales, indice_video_yt
+        videos_yt_actuales = cola
+        indice_video_yt = iv
+        await reproducir_video_youtube(u, t, idx_lista=iv)
+
+    vista_sugerencias = ft.Container(
         expand=True,
-        controls=[
-            ft.Container(
-                padding=ft.Padding.only(left=12, right=12, top=10, bottom=4),
-                content=ft.Column(
-                    spacing=4,
-                    controls=[
-                        ft.Row(
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            controls=[
-                                ft.Text("Listas sugeridas para ti", size=14, weight=ft.FontWeight.BOLD),
-                                ft.IconButton(icon=ft.Icons.REFRESH, tooltip="Actualizar", on_click=generar_sugerencias_historial),
-                            ],
-                        ),
-                        lbl_estado_sugerencias,
-                    ],
-                ),
-            ),
-            ft.Divider(height=1),
-            lista_sugerencias_ui,
-        ],
+        gradient=ft.LinearGradient(
+            begin=ft.Alignment.TOP_CENTER,
+            end=ft.Alignment.BOTTOM_CENTER,
+            colors=[ft.Colors.with_opacity(0.25, ft.Colors.GREEN_900), ft.Colors.BLACK],
+            stops=[0.0, 0.35],
+        ),
+        content=lista_sugerencias_ui,
     )
+
+
+
+
 
 
     # ================= MODO OPCIONES (TRANSICIÓN GLOBAL) =================
@@ -5479,68 +5687,62 @@ def main(page: ft.Page):
 
     _audio_manager_android = None
 
+
     def _hay_cascos_bluetooth_conectados():
-        """Consulta directamente a AudioManager de Android si hay auriculares Bluetooth activos."""
-        nonlocal _audio_manager_android
+        """Detecta en Android (sin root ni jnius) si hay auriculares Bluetooth conectados."""
         if not os.path.exists("/storage/emulated/0"):
             return None
+        import subprocess
+        # 1. Consultar media_router de Android (accesible para apps normales sin root)
         try:
-            if _audio_manager_android is None:
-                from jnius import autoclass
-                PythonActivity = autoclass("org.kivy.android.PythonActivity")
-                Context = autoclass("android.content.Context")
-                activity = PythonActivity.mActivity
-                if activity is None:
-                    # Fallback para Flet / Serious Python
-                    ActivityThread = autoclass("android.app.ActivityThread")
-                    app = ActivityThread.currentApplication()
-                    _audio_manager_android = app.getSystemService(Context.AUDIO_SERVICE)
-                else:
-                    _audio_manager_android = activity.getSystemService(Context.AUDIO_SERVICE)
-
-            # 2 = GET_DEVICES_OUTPUTS
-            dispositivos = _audio_manager_android.getDevices(2)
-            # Tipos de salida Bluetooth en Android:
-            # 7 = TYPE_BLUETOOTH_SCO, 8 = TYPE_BLUETOOTH_A2DP, 26 = TYPE_BLE_HEADSET, 27 = TYPE_BLE_SPEAKER
-            for dev in dispositivos:
-                tipo = dev.getType()
-                if tipo in (7, 8, 26, 27):
-                    return True
-            return False
+            out_mr = subprocess.check_output(
+                ["dumpsys", "media_router"],
+                timeout=1.2,
+                stderr=subprocess.DEVNULL,
+            ).decode("utf-8", errors="ignore")
+            for linea in out_mr.splitlines():
+                l_low = linea.lower()
+                if "mselectedroute" in l_low or "bluetooth" in l_low:
+                    if ("bluetooth" in l_low or "a2dp" in l_low) and "none" not in l_low and "null" not in l_low:
+                        return True
+            if "mSelectedRoute" in out_mr:
+                return False
         except Exception:
-            # Fallback secundario si jnius no está en el entorno: revisar dumpsys bluetooth_manager / BluetoothAdapter
-            try:
-                from jnius import autoclass
-                BluetoothAdapter = autoclass("android.bluetooth.BluetoothAdapter")
-                adapter = BluetoothAdapter.getDefaultAdapter()
-                if adapter is not None and adapter.isEnabled():
-                    # 2 = BluetoothProfile.A2DP, 1 = BluetoothProfile.HEADSET
-                    estado_a2dp = adapter.getProfileConnectionState(2)
-                    estado_hs = adapter.getProfileConnectionState(1)
-                    # 2 = STATE_CONNECTED
-                    return (estado_a2dp == 2) or (estado_hs == 2)
-            except Exception:
-                pass
-            return None
+            pass
 
+        # 2. Consultar estado del servicio bluetooth_manager
+        try:
+            out_bt = subprocess.check_output(
+                ["dumpsys", "bluetooth_manager"],
+                timeout=1.2,
+                stderr=subprocess.DEVNULL,
+            ).decode("utf-8", errors="ignore")
+            if "mEnable: false" in out_bt:
+                return False
+            for linea in out_bt.splitlines():
+                if "A2dpService" in linea or "HeadsetService" in linea or "LeAudioService" in linea:
+                    if "CONNECTED" in linea and "DISCONNECTED" not in linea:
+                        return True
+            if "BluetoothManager" in out_bt:
+                return False
+        except Exception:
+            pass
 
-
+        return None
 
     async def _vigilar_desconexion_bluetooth():
-        """Pausa automáticamente la reproducción al quitarse o desconectar los cascos Bluetooth."""
+        """Pausa automáticamente la reproducción al quitarse o guardar los cascos Bluetooth en la caja."""
         nonlocal esta_reproduciendo, pausado_por_usuario
         estaba_conectado = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
         while True:
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(1.0)
             if not esta_reproduciendo or pausado_por_usuario:
                 estaba_conectado = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
                 continue
 
             conectado_ahora = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
-            if conectado_ahora is None:
-                continue
 
-            # Si antes estaban conectados los cascos Bluetooth y ahora ya no lo están -> PAUSAR
+            # Detectar desconexión al meter los cascos en la caja
             if estaba_conectado is True and conectado_ahora is False:
                 pausado_por_usuario = True
                 esta_reproduciendo = False
@@ -5557,12 +5759,13 @@ def main(page: ft.Page):
                     page.update()
                 await actualizar_notificacion_bloqueo()
 
-            estaba_conectado = conectado_ahora
-            # Si ExoPlayer fue pausado por el sistema Android al guardar los cascos en la caja, sincronizar UI y notificación
+            if conectado_ahora is not None:
+                estaba_conectado = conectado_ahora
+
+            # Sincronizar si el motor nativo fue pausado por el sistema operativo
             if video_player and esta_reproduciendo and not pausado_por_usuario:
                 try:
-                    estado_nativo = await video_player.is_playing()
-                    if estado_nativo is False:
+                    if await video_player.is_playing() is False:
                         pausado_por_usuario = True
                         esta_reproduciendo = False
                         btn_play_pause.icon = ft.Icons.PLAY_ARROW
@@ -5572,6 +5775,7 @@ def main(page: ft.Page):
                         await actualizar_notificacion_bloqueo()
                 except Exception:
                     pass
+
 
 
 
