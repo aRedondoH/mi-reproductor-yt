@@ -1761,7 +1761,6 @@ def main(page: ft.Page):
             lbl_cancion_actual.value = titulo_final
             lbl_video_mini.value = titulo_final
             modo_video_yt = True
-            es_solo_audio_spotify = video_url.startswith("ytsearch1:")
 
             if video_player:
                 async with reproduccion_lock:
@@ -1769,8 +1768,9 @@ def main(page: ft.Page):
                     ignorar_estados_hasta = time.monotonic() + 1.2
                     playlist_local_cargada = False
 
-                    configurar_modo_visual_video(not es_solo_audio_spotify)
+                    configurar_modo_visual_video(False)
                     modo_video_yt = True
+
 
                     idx_relativo = indice_video_yt - base_idx_stream_nativa
                     if playlist_stream_cargada and 0 <= idx_relativo < len(video_player.playlist or []):
@@ -1823,23 +1823,21 @@ def main(page: ft.Page):
         if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE):
             app_en_segundo_plano = True
             if video_player and esta_reproduciendo and not pausado_por_usuario:
-                await asyncio.sleep(0.2)
+                if fila_cabecera_video.visible:
+                    configurar_modo_visual_video(False)
+                    page.update()
+                await asyncio.sleep(0.25)
                 try:
                     await video_player.play()
                 except Exception:
                     pass
-                if lbl_tiempo.value == "EN DIRECTO":
-                    await asyncio.sleep(0.5)
-                    try:
-                        await video_player.play()
-                    except Exception:
-                        pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
             try:
                 page.update()
             except Exception:
                 pass
+
 
 
 
@@ -2455,14 +2453,16 @@ def main(page: ft.Page):
         return url_raw
 
     def _crear_stream_con_buffer_metro(url_origen, token_actual):
-        """Buffer circular de 1.5MB con reconexión automática, CORS y cierre instantáneo."""
+        """Buffer circular continuo con soporte para reconexión de ExoPlayer en segundo plano."""
         import collections
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        cola_chunks = collections.deque(maxlen=380)
+        # Guardamos tuplas (indice_secuencia, bytes) para que si ExoPlayer reconecta no pierda el hilo
+        historial_chunks = collections.deque(maxlen=400)  # ~1.6 MB de colchón
         condicion = threading.Condition()
         content_type_holder = ["audio/mpeg"]
         primer_bloque_listo = threading.Event()
+        seq_actual = [0]
 
         def _descargador_resiliente():
             ctx = ssl._create_unverified_context()
@@ -2471,9 +2471,13 @@ def main(page: ft.Page):
                 try:
                     req = urllib.request.Request(
                         url_real,
-                        headers={"User-Agent": "ARPlayer/1.0", "Icy-MetaData": "0"},
+                        headers={
+                            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36",
+                            "Icy-MetaData": "0",
+                            "Connection": "keep-alive",
+                        },
                     )
-                    with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
                         ct = resp.headers.get("Content-Type") or "audio/mpeg"
                         if any(k in ct.lower() for k in ("mpegurl", "scpls", "text/plain")):
                             texto_pl = resp.read(4096).decode("utf-8", errors="ignore")
@@ -2488,17 +2492,20 @@ def main(page: ft.Page):
                             if not trozo:
                                 break
                             with condicion:
-                                cola_chunks.append(trozo)
+                                seq_actual[0] += 1
+                                historial_chunks.append((seq_actual[0], trozo))
                                 primer_bloque_listo.set()
                                 condicion.notify_all()
                 except Exception:
                     if radio_proxy_token != token_actual:
                         break
-                    time.sleep(1.2)
+                    time.sleep(1.0)
 
         threading.Thread(target=_descargador_resiliente, daemon=True).start()
 
         class ProxyBufferHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, format, *args):
                 pass
 
@@ -2507,27 +2514,41 @@ def main(page: ft.Page):
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "*")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_GET(self):
-                if not primer_bloque_listo.wait(timeout=3.0) or radio_proxy_token != token_actual:
+                if not primer_bloque_listo.wait(timeout=3.5) or radio_proxy_token != token_actual:
                     self.send_response(504)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+
                 self.send_response(200)
                 self.send_header("Content-Type", content_type_holder[0])
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "close")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
+
+                # Empezar desde los últimos ~256 KB disponibles (64 bloques) para tener colchón inmediato sin repetir lo viejo
+                with condicion:
+                    ultimo_seq_leido = historial_chunks[max(0, len(historial_chunks) - 64)][0] - 1 if historial_chunks else 0
+
                 try:
                     while radio_proxy_token == token_actual:
+                        lote = []
                         with condicion:
-                            while not cola_chunks and radio_proxy_token == token_actual:
+                            while radio_proxy_token == token_actual:
+                                lote = [data for s, data in historial_chunks if s > ultimo_seq_leido]
+                                if lote:
+                                    ultimo_seq_leido = historial_chunks[-1][0]
+                                    break
                                 condicion.wait(timeout=0.5)
-                            if radio_proxy_token != token_actual:
-                                break
-                            chunk = cola_chunks.popleft()
-                        self.wfile.write(chunk)
+                        if radio_proxy_token != token_actual:
+                            break
+                        for chunk in lote:
+                            self.wfile.write(chunk)
                         self.wfile.flush()
                 except Exception:
                     pass
@@ -2537,7 +2558,6 @@ def main(page: ft.Page):
         puerto = servidor.server_address[1]
         threading.Thread(target=servidor.serve_forever, daemon=True).start()
 
-        # Esperar en intervalos cortos por si el usuario pulsa otra emisora antes de terminar
         inicio = time.monotonic()
         while (time.monotonic() - inicio) < 3.5:
             if radio_proxy_token != token_actual:
@@ -2551,6 +2571,7 @@ def main(page: ft.Page):
             return None, None
 
         return servidor, f"http://127.0.0.1:{puerto}/stream.mp3"
+
 
     async def reproducir_radio(nombre, stream_url):
         nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
