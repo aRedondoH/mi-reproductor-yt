@@ -390,7 +390,8 @@ def main(page: ft.Page):
 
     
     async def reproducir_indice(indice):
-        nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada
+        nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada, playlist_stream_cargada
+        
 
         if not en_transicion_global:
             transicion_programada = False
@@ -415,6 +416,7 @@ def main(page: ft.Page):
         url_stream_actual = None
         titulo_stream_actual = None
         modo_video_yt = False
+        playlist_stream_cargada = False
 
         nombre = canciones_locales[indice_actual]
         lbl_cancion_actual.value = os.path.splitext(nombre)[0]
@@ -1434,11 +1436,36 @@ def main(page: ft.Page):
 
 
     async def on_video_position_change(e):
-        nonlocal ultimo_guardado_pos
+        nonlocal ultimo_guardado_pos, indice_actual, indice_video_yt, url_stream_actual
         if lbl_tiempo.value == "EN DIRECTO":
             return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         pos_ms = max(0, pos_ms)  # <--- CAMBIO: Evita que pos_ms sea negativo (-187)
+        # Detectar si ExoPlayer saltó automáticamente a la siguiente pista con el móvil bloqueado
+        if (
+            esta_reproduciendo
+            and not cambiando_pista
+            and not arrastrando_slider
+            and slider_progreso.value > 15000
+            and pos_ms < 2500
+        ):
+            if modo_video_yt and videos_yt_actuales and (indice_video_yt + 1) < len(videos_yt_actuales):
+                indice_video_yt += 1
+                v_sig, tit_sig = videos_yt_actuales[indice_video_yt]
+                url_stream_actual = v_sig
+                lbl_cancion_actual.value = tit_sig
+                lbl_video_mini.value = tit_sig
+                registrar_en_historial(tit_sig, "stream", v_sig)
+                page.run_task(actualizar_notificacion_bloqueo, titulo_custom=tit_sig)
+                page.run_task(precargar_siguiente_yt)
+            elif not modo_video_yt and canciones_locales and (indice_actual + 1) < len(canciones_locales):
+                indice_actual += 1
+                nom_sig = canciones_locales[indice_actual]
+                tit_local = os.path.splitext(nom_sig)[0]
+                lbl_cancion_actual.value = tit_local
+                registrar_en_historial(tit_local, "local", os.path.join(ruta_actual, nom_sig))
+                page.run_task(actualizar_notificacion_bloqueo)
+
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
@@ -1585,7 +1612,7 @@ def main(page: ft.Page):
                 [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache)],
                 key=os.path.getmtime,
             )
-            for viejo in archivos_c[:-15]:
+            for viejo in archivos_c[:-25]:
                 os.remove(viejo)
         except Exception:
             pass
@@ -1639,12 +1666,35 @@ def main(page: ft.Page):
 
     semaforo_precarga = asyncio.Semaphore(3)
 
+    playlist_stream_cargada = False
+    base_idx_stream_nativa = 0
+
+    async def _sincronizar_playlist_stream_nativa():
+        """Añade a video_player.playlist las canciones siguientes ya descargadas en caché."""
+        if not video_player or not modo_video_yt or not videos_yt_actuales:
+            return
+        try:
+            medias = []
+            for idx in range(base_idx_stream_nativa, len(videos_yt_actuales)):
+                v_url, _ = videos_yt_actuales[idx]
+                if v_url in cache_streams_yt:
+                    src_cache, _, _ = cache_streams_yt[v_url]
+                    medias.append(ftv.VideoMedia(resource=src_cache))
+                else:
+                    break
+            if len(medias) > len(video_player.playlist or []):
+                video_player.playlist = medias
+                video_player.update()
+        except Exception:
+            pass
+
+
     async def precargar_siguiente_yt():
         if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
             return
         total = len(videos_yt_actuales)
         indices_siguientes = []
-        for salto in range(1, 5):  # De la +1 a la +4 (pistas 2 a 5)
+        for salto in range(1, 9):  # Precarga las siguientes 8 canciones para el metro
             if total > salto:
                 idx = (indice_video_yt + salto) % total
                 if idx not in indices_siguientes:
@@ -1653,6 +1703,7 @@ def main(page: ft.Page):
         async def _precargar_con_limite(url_pista):
             async with semaforo_precarga:
                 await obtener_archivo_cache_yt(url_pista)
+                await _sincronizar_playlist_stream_nativa()
 
         tareas = [
             _precargar_con_limite(videos_yt_actuales[idx][0])
@@ -1676,9 +1727,11 @@ def main(page: ft.Page):
 
 
     async def reproducir_video_youtube(video_url, titulo, idx_lista=None):
-        nonlocal indice_actual, esta_reproduciendo, indice_video_yt
+        nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual
+        nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, cambiando_pista, ignorar_estados_hasta
+
+
         indice_actual = -1
-        nonlocal url_stream_actual
         url_stream_actual = video_url
         if idx_lista is not None:
             indice_video_yt = idx_lista
@@ -1695,9 +1748,6 @@ def main(page: ft.Page):
             actualizar_panel_caratula()
         if tabs.selected_index == 7:
             actualizar_vista_coche()
-
-
-
         page.update()
 
         try:
@@ -1710,51 +1760,58 @@ def main(page: ft.Page):
             titulo_final = titulo_real or titulo
             lbl_cancion_actual.value = titulo_final
             lbl_video_mini.value = titulo_final
-
-            nonlocal modo_video_yt, playlist_local_cargada
             modo_video_yt = True
             es_solo_audio_spotify = video_url.startswith("ytsearch1:")
 
             if video_player:
-                playlist_local_cargada = False
-                try:
-                    await audio_player.pause()
-                except Exception:
-                    pass
-                try:
-                    await video_player.pause()
-                except Exception:
-                    pass
+                async with reproduccion_lock:
+                    cambiando_pista = True
+                    ignorar_estados_hasta = time.monotonic() + 1.2
+                    playlist_local_cargada = False
 
-                configurar_modo_visual_video(not es_solo_audio_spotify)
-                modo_video_yt = True
-                video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
-                video_player.update()
-                await asyncio.sleep(0.1)
-                await video_player.jump_to(0)
-                await video_player.play()
-                if pitch_porcentaje != 0.0:
-                    _aplicar_pitch_al_motor()
-                esta_reproduciendo = True
-                btn_play_pause.icon = ft.Icons.PAUSE
-                page.update()
+                    configurar_modo_visual_video(not es_solo_audio_spotify)
+                    modo_video_yt = True
+
+                    idx_relativo = indice_video_yt - base_idx_stream_nativa
+                    if playlist_stream_cargada and 0 <= idx_relativo < len(video_player.playlist or []):
+                        await video_player.jump_to(idx_relativo)
+                        await video_player.play()
+                    else:
+                        base_idx_stream_nativa = max(0, indice_video_yt)
+                        video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
+                        playlist_stream_cargada = True
+                        video_player.update()
+                        await asyncio.sleep(0.1)
+                        await video_player.jump_to(0)
+                        await video_player.play()
+
+
+                    if pitch_porcentaje != 0.0:
+                        _aplicar_pitch_al_motor()
+                    esta_reproduciendo = True
+                    btn_play_pause.icon = ft.Icons.PAUSE
+                    btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                    if not app_en_segundo_plano:
+                        page.update()
+
+                    await asyncio.sleep(0.25)
+                    cambiando_pista = False
+                    ignorar_estados_hasta = time.monotonic() + 0.5
             else:
                 audio_player.src = stream_url
                 audio_player.update()
                 await asyncio.sleep(0.1)
                 await audio_player.play()
-                if pitch_porcentaje != 0.0:
-                    _aplicar_pitch_al_motor()
                 esta_reproduciendo = True
                 btn_play_pause.icon = ft.Icons.PAUSE
                 page.update()
 
-
             registrar_en_historial(titulo_final, "stream", video_url)
-            page.run_task(actualizar_notificacion_bloqueo, titulo_custom=titulo_final)
+            await actualizar_notificacion_bloqueo(titulo_custom=titulo_final)
             page.run_task(precargar_siguiente_yt)
 
         except Exception as err:
+            cambiando_pista = False
             lbl_cancion_actual.value = "Error al reproducir"
             msg_err = str(err) or type(err).__name__
             status_busqueda.value = f"Error: {msg_err[:65]}"
@@ -2322,17 +2379,48 @@ def main(page: ft.Page):
     )
     radio_actual_url = None
     radio_actual_nombre = ""
-    lbl_estado_radio = ft.Text("Selecciona una emisora para escuchar", size=12, color=ft.Colors.GREY_400)
+    radio_proxy_token = 0
+    radio_proxy_servidor = None
+    lbl_estado_radio = ft.Text("Selecciona categoría o busca una emisora", size=12, color=ft.Colors.GREY_400)
+
+    dd_categoria_radio = ft.Dropdown(
+        label="Categoría (Top 15)",
+        value="",
+        dense=True,
+        text_size=13,
+        border=ft.OutlineInputBorder(border_radius=10),
+        options=[
+            ft.dropdown.Option("", "🇪🇸 Top España"),
+            ft.dropdown.Option("pop", "🎵 Pop"),
+            ft.dropdown.Option("rock", "🎸 Rock"),
+            ft.dropdown.Option("techno", "🔊 Techno"),
+            ft.dropdown.Option("afro house", "🌴 Afro House"),
+            ft.dropdown.Option("deep house", "🌊 Deep House"),
+            ft.dropdown.Option("house", "🏠 House"),
+            ft.dropdown.Option("electronic", "🎧 Electrónica / Dance"),
+            ft.dropdown.Option("trance", "⚡ Trance"),
+            ft.dropdown.Option("chillout", "🌅 Chillout / Lounge"),
+            ft.dropdown.Option("latin", "💃 Latina / Reggaetón"),
+            ft.dropdown.Option("80s", "📼 Éxitos 80s"),
+            ft.dropdown.Option("90s", "💿 Éxitos 90s"),
+            ft.dropdown.Option("hiphop", "🎤 Hip-Hop / Rap"),
+            ft.dropdown.Option("indie", "🎸 Indie / Alternativa"),
+            ft.dropdown.Option("jazz", "🎷 Jazz"),
+            ft.dropdown.Option("classical", "🎻 Clásica"),
+            ft.dropdown.Option("news", "📰 Noticias / Deportes"),
+        ],
+        on_select=lambda e: page.run_task(cargar_radios, "", e.control.value),
+    )
 
     txt_buscar_radio = ft.TextField(
-        hint_text="Buscar emisora (ej. Rock FM, Los 40, SER...)",
+        hint_text="Buscar emisora (ej. Rock FM, Los 40...)",
         expand=True,
         height=44,
         text_size=14,
         border=ft.OutlineInputBorder(border_radius=10),
-        on_submit=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value),
+        on_submit=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
     )
-    
+
     def actualizar_resaltado_radios():
         for tarjeta in lista_radios_ui.controls:
             if not isinstance(tarjeta, ft.Container) or not tarjeta.data:
@@ -2343,20 +2431,126 @@ def main(page: ft.Page):
                 ft.Colors.AMBER_300 if es_activa else ft.Colors.GREY_800,
             )
             tarjeta.bgcolor = ft.Colors.AMBER_900 if es_activa else ft.Colors.GREY_900
-            # Mostrar/ocultar el badge de ecualizador en la esquina superior derecha
             col = tarjeta.content
             if isinstance(col, ft.Column) and col.controls:
                 stack_logo = col.controls[0].content
                 if isinstance(stack_logo, ft.Stack) and len(stack_logo.controls) > 1:
                     stack_logo.controls[1].visible = es_activa
 
+    def _resolver_url_stream_directa(url_raw, ctx):
+        """Si la radio devuelve un archivo .m3u o .pls, extrae la URL real de audio."""
+        try:
+            if any(ext in url_raw.lower() for ext in (".m3u", ".pls")):
+                req = urllib.request.Request(url_raw, headers={"User-Agent": "ARPlayer/1.0"})
+                with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                    texto = resp.read(8192).decode("utf-8", errors="ignore")
+                for linea in texto.splitlines():
+                    linea = linea.strip()
+                    if linea.startswith("http"):
+                        return linea
+                    if linea.lower().startswith("file1="):
+                        return linea.split("=", 1)[1].strip()
+        except Exception:
+            pass
+        return url_raw
 
-    
+    def _crear_stream_con_buffer_metro(url_origen, token_actual):
+        """Buffer circular de 1.5MB con reconexión automática y soporte CORS."""
+        import collections
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        cola_chunks = collections.deque(maxlen=380)  # ~1.5 MB de audio adelantado
+        condicion = threading.Condition()
+        content_type_holder = ["audio/mpeg"]
+        primer_bloque_listo = threading.Event()
+
+        def _descargador_resiliente():
+            ctx = ssl._create_unverified_context()
+            url_real = _resolver_url_stream_directa(url_origen, ctx)
+            while radio_proxy_token == token_actual:
+                try:
+                    req = urllib.request.Request(
+                        url_real,
+                        headers={"User-Agent": "ARPlayer/1.0", "Icy-MetaData": "0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                        ct = resp.headers.get("Content-Type") or "audio/mpeg"
+                        if "mpegurl" in ct.lower() or "scpls" in ct.lower() or "text/plain" in ct.lower():
+                            texto_pl = resp.read(4096).decode("utf-8", errors="ignore")
+                            for l in texto_pl.splitlines():
+                                if l.strip().startswith("http"):
+                                    url_real = l.strip()
+                                    break
+                            continue
+                        content_type_holder[0] = ct
+                        while radio_proxy_token == token_actual:
+                            trozo = resp.read(4096)
+                            if not trozo:
+                                break
+                            with condicion:
+                                cola_chunks.append(trozo)
+                                primer_bloque_listo.set()
+                                condicion.notify_all()
+                except Exception:
+                    time.sleep(1.5)
+
+        threading.Thread(target=_descargador_resiliente, daemon=True).start()
+
+        class ProxyBufferHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_OPTIONS(self):
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "*")
+                self.end_headers()
+
+            def do_GET(self):
+                if not primer_bloque_listo.wait(timeout=4.0):
+                    self.send_response(504)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", content_type_holder[0])
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                try:
+                    while radio_proxy_token == token_actual:
+                        with condicion:
+                            while not cola_chunks and radio_proxy_token == token_actual:
+                                condicion.wait(timeout=1.0)
+                            if radio_proxy_token != token_actual:
+                                break
+                            chunk = cola_chunks.popleft()
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except Exception:
+                    pass
+
+        servidor = HTTPServer(("127.0.0.1", 0), ProxyBufferHandler)
+        puerto = servidor.server_address[1]
+        threading.Thread(target=servidor.serve_forever, daemon=True).start()
+
+        # Si la emisora no envía audio en 3.5s, abortar sin colgar el reproductor
+        if not primer_bloque_listo.wait(timeout=3.5):
+            try:
+                servidor.shutdown()
+            except Exception:
+                pass
+            return None, None
+
+        return servidor, f"http://127.0.0.1:{puerto}/stream.mp3"
+
     async def reproducir_radio(nombre, stream_url):
-        nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada
-        nonlocal radio_actual_url, radio_actual_nombre
+        nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
+        nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor
+
         indice_actual = -1
         playlist_local_cargada = False
+        playlist_stream_cargada = False
         pausado_por_usuario = False
         radio_actual_url = stream_url
         radio_actual_nombre = nombre
@@ -2364,33 +2558,60 @@ def main(page: ft.Page):
         if modo_video_yt:
             await cerrar_reproductor_video()
 
+        lbl_estado_radio.value = f"Conectando y llenando buffer: {nombre}..."
+        actualizar_resaltado_radios()
+        page.update()
+
+        radio_proxy_token += 1
+        if radio_proxy_servidor:
+            try:
+                radio_proxy_servidor.shutdown()
+            except Exception:
+                pass
+        radio_proxy_servidor, url_buffer_local = await asyncio.to_thread(
+            _crear_stream_con_buffer_metro, stream_url, radio_proxy_token
+        )
+
+        if not url_buffer_local:
+            lbl_estado_radio.value = f"⚠ '{nombre}' no responde o está caída. Prueba otra."
+            page.update()
+            return
+
         lbl_cancion_actual.value = f"📻 {nombre}"
-        lbl_estado_radio.value = f"Sonando: {nombre}"
+        lbl_estado_radio.value = f"Sonando (Buffer metro activo): {nombre}"
         lbl_tiempo.value = "EN DIRECTO"
         slider_progreso.value = 0
         slider_progreso.max = 100
         esta_reproduciendo = True
         btn_play_pause.icon = ft.Icons.PAUSE
         btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
-        actualizar_resaltado_radios()
         page.update()
 
-        if video_player:
-            configurar_modo_visual_video(False)
-            video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
-            video_player.update()
-            await asyncio.sleep(0.1)
-            await video_player.jump_to(0)
-            await video_player.play()
-        else:
-            audio_player.src = stream_url
-            audio_player.update()
-            await audio_player.play()
+        try:
+            if video_player:
+                configurar_modo_visual_video(False)
+                video_player.playlist = [ftv.VideoMedia(resource=url_buffer_local)]
+                video_player.update()
+                await asyncio.sleep(0.25)
+                await video_player.jump_to(0)
+                await video_player.play()
+            else:
+                audio_player.src = url_buffer_local
+                audio_player.update()
+                await asyncio.wait_for(audio_player.play(), timeout=5.0)
+        except Exception:
+            lbl_estado_radio.value = f"⚠ Formato no soportado en '{nombre}'. Prueba otra."
+            esta_reproduciendo = False
+            btn_play_pause.icon = ft.Icons.PLAY_ARROW
+            page.update()
+            return
 
         registrar_en_historial(f"📻 {nombre}", "radio", stream_url)
         await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
 
 
+        
+        
     async def configurar_token_audd(e=None):
         token_actual = await prefs.get("audd_api_token") or ""
         txt_token = ft.TextField(
@@ -2437,7 +2658,7 @@ def main(page: ft.Page):
             dlg_tok.open = True
             page.update()
 
-    async def cargar_radios(filtro=""):
+    async def cargar_radios(filtro="", categoria=""):
         lista_radios_ui.controls = [
             ft.Container(
                 padding=20,
@@ -2450,14 +2671,19 @@ def main(page: ft.Page):
         def _fetch_radios():
             params = {
                 "hidebroken": "true",
-                "order": "clickcount",
+                "lastcheckok": "1",
+                "order": "votes",
                 "reverse": "true",
-                "limit": "35",
             }
             if filtro and filtro.strip():
                 params["name"] = filtro.strip()
+                params["limit"] = "30"
+            elif categoria and categoria.strip():
+                params["tag"] = categoria.strip()
+                params["limit"] = "15"
             else:
                 params["countrycode"] = "ES"
+                params["limit"] = "30"
 
             query_str = urllib.parse.urlencode(params)
             servidores = [
@@ -2493,19 +2719,11 @@ def main(page: ft.Page):
                     continue
 
                 es_activa = (stream == radio_actual_url)
-
                 icono_emisora = (
-                    ft.Image(
-                        src=favicon,
-                        width=54,
-                        height=54,
-                        fit=ft.BoxFit.CONTAIN,
-                        border_radius=10,
-                    )
+                    ft.Image(src=favicon, width=54, height=54, fit=ft.BoxFit.CONTAIN, border_radius=10)
                     if favicon.startswith("http")
                     else ft.Icon(ft.Icons.RADIO, size=40, color=ft.Colors.RED_400)
                 )
-
                 badge_sonando = ft.Container(
                     visible=es_activa,
                     right=0,
@@ -2517,7 +2735,6 @@ def main(page: ft.Page):
                     alignment=ft.Alignment.CENTER,
                     content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=13, color=ft.Colors.BLACK),
                 )
-
                 items.append(
                     ft.Container(
                         data=stream,
@@ -2559,9 +2776,8 @@ def main(page: ft.Page):
                     )
                 )
             lista_radios_ui.controls = items if items else [ft.Text("No se encontraron emisoras.", color=ft.Colors.GREY_400)]
-
-
-
+            if categoria:
+                lbl_estado_radio.value = f"Top {len(items)} emisoras de {categoria.upper()}"
         except Exception as ex:
             lista_radios_ui.controls = [ft.Text(f"Error cargando emisoras: {ex}", color=ft.Colors.RED_400)]
         page.update()
@@ -2580,7 +2796,6 @@ def main(page: ft.Page):
             import uuid
             ctx = ssl._create_unverified_context()
 
-            # 1. Intento rápido por metadatos ICY
             try:
                 req_icy = urllib.request.Request(
                     url_stream,
@@ -2608,7 +2823,6 @@ def main(page: ft.Page):
             except Exception:
                 pass
 
-            # 2. Huella acústica estilo Shazam (4.5s de audio)
             req_audio = urllib.request.Request(
                 url_stream,
                 headers={"User-Agent": "ARPlayer/1.0"},
@@ -2653,7 +2867,6 @@ def main(page: ft.Page):
                 if not raw_resp:
                     return None, "Respuesta vacía del servidor."
                 datos = json.loads(raw_resp)
-
 
             if datos.get("status") == "success" and datos.get("result"):
                 res = datos["result"]
@@ -2727,6 +2940,10 @@ def main(page: ft.Page):
             dlg_detectada.open = True
             page.update()
 
+
+
+
+
     vista_radio = ft.Column(
         expand=True,
         controls=[
@@ -2735,6 +2952,7 @@ def main(page: ft.Page):
                 content=ft.Column(
                     spacing=6,
                     controls=[
+                        dd_categoria_radio,
                         ft.Row(
                             spacing=6,
                             controls=[
@@ -2744,7 +2962,7 @@ def main(page: ft.Page):
                                     bgcolor=ft.Colors.AMBER_300,
                                     icon_color=ft.Colors.BLACK,
                                     tooltip="Buscar emisora",
-                                    on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value),
+                                    on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
                                 ),
                                 ft.IconButton(
                                     icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
@@ -2768,6 +2986,7 @@ def main(page: ft.Page):
             lista_radios_ui,
         ],
     )
+
 
     spotify_token = None
     spotify_client_token = None
