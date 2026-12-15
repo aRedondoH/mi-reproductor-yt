@@ -5477,6 +5477,83 @@ def main(page: ft.Page):
         ], spacing=0),
     )
 
+    def _hay_cascos_bluetooth_conectados():
+        """Detecta en Android (sin root) si el audio está saliendo por auriculares Bluetooth."""
+        if not os.path.exists("/storage/emulated/0"):
+            return None
+        try:
+            import subprocess
+            salida = subprocess.check_output(
+                ["getprop"],
+                timeout=1.0,
+                stderr=subprocess.DEVNULL,
+            ).decode("utf-8", errors="ignore")
+
+            for linea in salida.splitlines():
+                if any(k in linea for k in ("bluetooth.a2dp", "bluetooth.headset", "audio.bt")):
+                    val = linea.split(":", 1)[1].strip(" []").lower() if ":" in linea else ""
+                    if val in ("1", "true", "connected", "active"):
+                        return True
+
+            if os.path.isfile("/proc/asound/cards"):
+                with open("/proc/asound/cards", "r", encoding="utf-8", errors="ignore") as f:
+                    cards = f.read().lower()
+                if any(k in cards for k in ("bluetooth", "bt-sco", "a2dp")):
+                    return True
+
+            return False
+        except Exception:
+            return None
+
+
+
+    async def _vigilar_desconexion_bluetooth():
+        """Pausa automáticamente la reproducción al quitarse o desconectar los cascos Bluetooth."""
+        nonlocal esta_reproduciendo, pausado_por_usuario
+        estaba_conectado = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
+        while True:
+            await asyncio.sleep(1.2)
+            if not esta_reproduciendo or pausado_por_usuario:
+                estaba_conectado = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
+                continue
+
+            conectado_ahora = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
+            if conectado_ahora is None:
+                continue
+
+            # Si antes estaban conectados los cascos Bluetooth y ahora ya no lo están -> PAUSAR
+            if estaba_conectado is True and conectado_ahora is False:
+                pausado_por_usuario = True
+                esta_reproduciendo = False
+                try:
+                    if video_player:
+                        await video_player.pause()
+                    else:
+                        await audio_player.pause()
+                except Exception:
+                    pass
+                btn_play_pause.icon = ft.Icons.PLAY_ARROW
+                btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+                if not app_en_segundo_plano:
+                    page.update()
+                await actualizar_notificacion_bloqueo()
+
+            estaba_conectado = conectado_ahora
+            # Si ExoPlayer fue pausado por el sistema Android al guardar los cascos en la caja, sincronizar UI y notificación
+            if video_player and esta_reproduciendo and not pausado_por_usuario:
+                try:
+                    estado_nativo = await video_player.is_playing()
+                    if estado_nativo is False:
+                        pausado_por_usuario = True
+                        esta_reproduciendo = False
+                        btn_play_pause.icon = ft.Icons.PLAY_ARROW
+                        btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+                        if not app_en_segundo_plano:
+                            page.update()
+                        await actualizar_notificacion_bloqueo()
+                except Exception:
+                    pass
+
 
 
 
@@ -5486,16 +5563,21 @@ def main(page: ft.Page):
         
         actualizar_lista_historial_ui() 
         generar_sugerencias_historial()
-        for p in (
+        permisos_solicitados = [
             fph.Permission.AUDIO,
             fph.Permission.MANAGE_EXTERNAL_STORAGE,
             fph.Permission.STORAGE,
             fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS,
-        ):
+        ]
+        if hasattr(fph.Permission, "BLUETOOTH_CONNECT"):
+            permisos_solicitados.append(fph.Permission.BLUETOOTH_CONNECT)
+
+        for p in permisos_solicitados:
             try:
                 await permisos.request(p)
             except Exception:
                 pass
+
 
         try:
             await notificaciones.request_permissions()
@@ -5555,6 +5637,7 @@ def main(page: ft.Page):
         # page.run_task(cargar_radios)
         # if await prefs.get("spotify_sp_dc"):
             # page.run_task(cargar_playlists_spotify)
+        page.run_task(_vigilar_desconexion_bluetooth)       
         page.run_task(cargar_radios)
         if await _leer_sp_dc_guardado():
             lbl_estado_spotify.value = "Reconectando con Spotify..."
