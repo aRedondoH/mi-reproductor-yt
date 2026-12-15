@@ -2455,11 +2455,11 @@ def main(page: ft.Page):
         return url_raw
 
     def _crear_stream_con_buffer_metro(url_origen, token_actual):
-        """Buffer circular de 1.5MB con reconexión automática y soporte CORS."""
+        """Buffer circular de 1.5MB con reconexión automática, CORS y cierre instantáneo."""
         import collections
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        cola_chunks = collections.deque(maxlen=380)  # ~1.5 MB de audio adelantado
+        cola_chunks = collections.deque(maxlen=380)
         condicion = threading.Condition()
         content_type_holder = ["audio/mpeg"]
         primer_bloque_listo = threading.Event()
@@ -2473,9 +2473,9 @@ def main(page: ft.Page):
                         url_real,
                         headers={"User-Agent": "ARPlayer/1.0", "Icy-MetaData": "0"},
                     )
-                    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                    with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
                         ct = resp.headers.get("Content-Type") or "audio/mpeg"
-                        if "mpegurl" in ct.lower() or "scpls" in ct.lower() or "text/plain" in ct.lower():
+                        if any(k in ct.lower() for k in ("mpegurl", "scpls", "text/plain")):
                             texto_pl = resp.read(4096).decode("utf-8", errors="ignore")
                             for l in texto_pl.splitlines():
                                 if l.strip().startswith("http"):
@@ -2492,7 +2492,9 @@ def main(page: ft.Page):
                                 primer_bloque_listo.set()
                                 condicion.notify_all()
                 except Exception:
-                    time.sleep(1.5)
+                    if radio_proxy_token != token_actual:
+                        break
+                    time.sleep(1.2)
 
         threading.Thread(target=_descargador_resiliente, daemon=True).start()
 
@@ -2508,7 +2510,7 @@ def main(page: ft.Page):
                 self.end_headers()
 
             def do_GET(self):
-                if not primer_bloque_listo.wait(timeout=4.0):
+                if not primer_bloque_listo.wait(timeout=3.0) or radio_proxy_token != token_actual:
                     self.send_response(504)
                     self.end_headers()
                     return
@@ -2521,7 +2523,7 @@ def main(page: ft.Page):
                     while radio_proxy_token == token_actual:
                         with condicion:
                             while not cola_chunks and radio_proxy_token == token_actual:
-                                condicion.wait(timeout=1.0)
+                                condicion.wait(timeout=0.5)
                             if radio_proxy_token != token_actual:
                                 break
                             chunk = cola_chunks.popleft()
@@ -2530,16 +2532,22 @@ def main(page: ft.Page):
                 except Exception:
                     pass
 
-        servidor = HTTPServer(("127.0.0.1", 0), ProxyBufferHandler)
+        servidor = ThreadingHTTPServer(("127.0.0.1", 0), ProxyBufferHandler)
+        servidor.daemon_threads = True
         puerto = servidor.server_address[1]
         threading.Thread(target=servidor.serve_forever, daemon=True).start()
 
-        # Si la emisora no envía audio en 3.5s, abortar sin colgar el reproductor
-        if not primer_bloque_listo.wait(timeout=3.5):
-            try:
-                servidor.shutdown()
-            except Exception:
-                pass
+        # Esperar en intervalos cortos por si el usuario pulsa otra emisora antes de terminar
+        inicio = time.monotonic()
+        while (time.monotonic() - inicio) < 3.5:
+            if radio_proxy_token != token_actual:
+                threading.Thread(target=servidor.shutdown, daemon=True).start()
+                return None, None
+            if primer_bloque_listo.wait(timeout=0.15):
+                break
+
+        if not primer_bloque_listo.is_set() or radio_proxy_token != token_actual:
+            threading.Thread(target=servidor.shutdown, daemon=True).start()
             return None, None
 
         return servidor, f"http://127.0.0.1:{puerto}/stream.mp3"
@@ -2547,6 +2555,10 @@ def main(page: ft.Page):
     async def reproducir_radio(nombre, stream_url):
         nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
         nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor
+
+        # Invalidar al instante cualquier petición de radio anterior
+        radio_proxy_token += 1
+        mi_token_radio = radio_proxy_token
 
         indice_actual = -1
         playlist_local_cargada = False
@@ -2558,19 +2570,27 @@ def main(page: ft.Page):
         if modo_video_yt:
             await cerrar_reproductor_video()
 
-        lbl_estado_radio.value = f"Conectando y llenando buffer: {nombre}..."
+        # Apagar el servidor anterior en un hilo aparte para no bloquear nunca la interfaz
+        if radio_proxy_servidor:
+            srv_viejo = radio_proxy_servidor
+            radio_proxy_servidor = None
+            threading.Thread(target=srv_viejo.shutdown, daemon=True).start()
+
+        lbl_estado_radio.value = f"Conectando: {nombre}..."
         actualizar_resaltado_radios()
         page.update()
 
-        radio_proxy_token += 1
-        if radio_proxy_servidor:
-            try:
-                radio_proxy_servidor.shutdown()
-            except Exception:
-                pass
-        radio_proxy_servidor, url_buffer_local = await asyncio.to_thread(
-            _crear_stream_con_buffer_metro, stream_url, radio_proxy_token
+        srv_nuevo, url_buffer_local = await asyncio.to_thread(
+            _crear_stream_con_buffer_metro, stream_url, mi_token_radio
         )
+
+        # Si el usuario pulsó otra radio mientras esta conectaba, abortar silenciosamente
+        if mi_token_radio != radio_proxy_token:
+            if srv_nuevo:
+                threading.Thread(target=srv_nuevo.shutdown, daemon=True).start()
+            return
+
+        radio_proxy_servidor = srv_nuevo
 
         if not url_buffer_local:
             lbl_estado_radio.value = f"⚠ '{nombre}' no responde o está caída. Prueba otra."
@@ -2592,7 +2612,9 @@ def main(page: ft.Page):
                 configurar_modo_visual_video(False)
                 video_player.playlist = [ftv.VideoMedia(resource=url_buffer_local)]
                 video_player.update()
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.2)
+                if mi_token_radio != radio_proxy_token:
+                    return
                 await video_player.jump_to(0)
                 await video_player.play()
             else:
@@ -2600,14 +2622,17 @@ def main(page: ft.Page):
                 audio_player.update()
                 await asyncio.wait_for(audio_player.play(), timeout=5.0)
         except Exception:
-            lbl_estado_radio.value = f"⚠ Formato no soportado en '{nombre}'. Prueba otra."
-            esta_reproduciendo = False
-            btn_play_pause.icon = ft.Icons.PLAY_ARROW
-            page.update()
+            if mi_token_radio == radio_proxy_token:
+                lbl_estado_radio.value = f"⚠ Formato no soportado en '{nombre}'. Prueba otra."
+                esta_reproduciendo = False
+                btn_play_pause.icon = ft.Icons.PLAY_ARROW
+                page.update()
             return
 
-        registrar_en_historial(f"📻 {nombre}", "radio", stream_url)
-        await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
+        if mi_token_radio == radio_proxy_token:
+            registrar_en_historial(f"📻 {nombre}", "radio", stream_url)
+            await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
+
 
 
         
