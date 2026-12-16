@@ -6000,8 +6000,7 @@ def main(page: ft.Page):
         ], spacing=0),
     )
 
-    _audio_manager_android = None
-    _bt_device_callback = None
+    _sensor_bt_audio = None
 
     async def _pausar_por_desconexion_auriculares():
         nonlocal esta_reproduciendo, pausado_por_usuario
@@ -6022,83 +6021,72 @@ def main(page: ft.Page):
             page.update()
         await actualizar_notificacion_bloqueo()
 
-    def _registrar_listener_bluetooth_nativo():
-        """Registra AudioDeviceCallback en Android (HyperOS / Poco F7 Ultra) para detectar desconexión BT."""
-        nonlocal _audio_manager_android, _bt_device_callback
-        if not es_android:
-            return False
-        try:
-            from jnius import autoclass, PythonJavaClass, java_method
+    def _crear_wav_silencio_sensor():
+        """Genera un WAV silencioso de 1 segundo para que audioplayers escuche ACTION_AUDIO_BECOMING_NOISY."""
+        import wave
+        ruta_wav = os.path.join(raiz_assets, ".bt_sensor_silence.wav")
+        if not os.path.isfile(ruta_wav):
+            with wave.open(ruta_wav, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(8000)
+                wf.writeframes(b"\x00\x00" * 8000)
+        return ruta_wav
 
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Context = autoclass("android.content.Context")
-            Handler = autoclass("android.os.Handler")
-            Looper = autoclass("android.os.Looper")
-
-            # Tipos de dispositivo Bluetooth en Android AudioDeviceInfo:
-            # 7 = TYPE_BLUETOOTH_SCO, 8 = TYPE_BLUETOOTH_A2DP, 26 = TYPE_BLE_HEADSET, 27 = TYPE_BLE_SPEAKER
-            TIPOS_BT = {7, 8, 26, 27, 30}
-
-            class BluetoothAudioDeviceCallback(PythonJavaClass):
-                __javainterfaces__ = ["android/media/AudioDeviceCallback"]
-                __javacontext__ = "app"
-
-                @java_method("([Landroid/media/AudioDeviceInfo;)V")
-                def onAudioDevicesAdded(self, addedDevices):
-                    pass
-
-                @java_method("([Landroid/media/AudioDeviceInfo;)V")
-                def onAudioDevicesRemoved(self, removedDevices):
-                    try:
-                        for dev in removedDevices:
-                            if dev.getType() in TIPOS_BT:
-                                page.run_task(_pausar_por_desconexion_auriculares)
-                                break
-                    except Exception:
-                        pass
-
-            activity = PythonActivity.mActivity
-            _audio_manager_android = activity.getSystemService(Context.AUDIO_SERVICE)
-            _bt_device_callback = BluetoothAudioDeviceCallback()
-            _audio_manager_android.registerAudioDeviceCallback(
-                _bt_device_callback, Handler(Looper.getMainLooper())
-            )
-            return True
-        except Exception:
-            return False
+    async def _on_sensor_bt_state(e: fta.AudioStateChangeEvent):
+        # audioplayers en Android registra BroadcastReceiver(ACTION_AUDIO_BECOMING_NOISY).
+        # Cuando guardas los Redmi en la caja, Android lanza BECOMING_NOISY y este sensor pasa a PAUSED.
+        # Cuando bloqueas la pantalla del Poco F7 Ultra, NO se dispara.
+        if e.state == fta.AudioState.PAUSED and esta_reproduciendo and not pausado_por_usuario and not cambiando_pista:
+            await _pausar_por_desconexion_auriculares()
 
     async def _vigilar_desconexion_bluetooth():
-        """Detecta la desconexión física de los auriculares Bluetooth sin interferir al bloquear pantalla."""
-        if _registrar_listener_bluetooth_nativo():
+        """Mantiene activo el receptor nativo ACTION_AUDIO_BECOMING_NOISY de Android mientras suena música."""
+        nonlocal _sensor_bt_audio
+        if not es_android or not video_player:
             return
-
-        # Respaldo si jnius no está presente en el paquete: consultar AudioManager.getDevices(GET_DEVICES_OUTPUTS)
         try:
-            from jnius import autoclass
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Context = autoclass("android.content.Context")
-            am = PythonActivity.mActivity.getSystemService(Context.AUDIO_SERVICE)
-            TIPOS_BT = {7, 8, 26, 27, 30}
+            ruta_silencio = await asyncio.to_thread(_crear_wav_silencio_sensor)
+            try:
+                ctx_sensor = fta.AudioContext(
+                    focus=fta.AudioFocus.NONE,
+                    respect_silence=False,
+                    stay_awake=False,
+                )
+            except TypeError:
+                ctx_sensor = fta.AudioContext(
+                    focus=fta.AudioFocus.NONE,
+                    respect_silence=False,
+                )
 
-            def _bt_conectado():
-                for d in am.getDevices(2):  # 2 = GET_DEVICES_OUTPUTS
-                    if d.getType() in TIPOS_BT:
-                        return True
-                return False
+            _sensor_bt_audio = fta.Audio(
+                src=ruta_silencio,
+                autoplay=False,
+                volume=0.0,
+                release_mode=fta.ReleaseMode.LOOP,
+                context=ctx_sensor,
+                on_state_change=_on_sensor_bt_state,
+            )
+            page.services.append(_sensor_bt_audio) if hasattr(page, "services") else page.overlay.append(_sensor_bt_audio)
+            page.update()
 
-            estaba_bt = _bt_conectado()
+            estaba_activo = False
             while True:
                 await asyncio.sleep(0.5)
-                ahora_bt = _bt_conectado()
-                if estaba_bt and not ahora_bt and esta_reproduciendo and not pausado_por_usuario:
-                    await _pausar_por_desconexion_auriculares()
-                estaba_bt = ahora_bt
+                debe_estar_activo = bool(esta_reproduciendo and not pausado_por_usuario)
+                if debe_estar_activo and not estaba_activo:
+                    try:
+                        await _sensor_bt_audio.play()
+                    except Exception:
+                        pass
+                elif not debe_estar_activo and estaba_activo:
+                    try:
+                        await _sensor_bt_audio.pause()
+                    except Exception:
+                        pass
+                estaba_activo = debe_estar_activo
         except Exception:
             pass
-
-
-
-
 
 
 
