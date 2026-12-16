@@ -13,7 +13,9 @@ dependencies = [
     "nest-asyncio",
     "mutagen",
     "numpy",
+    "pyjnius",
 ]
+
 
 
 

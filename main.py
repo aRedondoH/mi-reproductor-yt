@@ -1861,11 +1861,9 @@ def main(page: ft.Page):
                 if fila_cabecera_video.visible:
                     configurar_modo_visual_video(False)
                     page.update()
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.25)
                 try:
-                    # Solo reanudar si el usuario no pausó y los auriculares siguen conectados
-                    if esta_reproduciendo and not pausado_por_usuario and await video_player.is_playing():
-                        await video_player.play()
+                    await video_player.play()
                 except Exception:
                     pass
         elif e.state == ft.AppLifecycleState.RESUME:
@@ -1874,6 +1872,7 @@ def main(page: ft.Page):
                 page.update()
             except Exception:
                 pass
+
 
 
 
@@ -6002,6 +6001,7 @@ def main(page: ft.Page):
     )
 
     _audio_manager_android = None
+    _bt_device_callback = None
 
     async def _pausar_por_desconexion_auriculares():
         nonlocal esta_reproduciendo, pausado_por_usuario
@@ -6012,7 +6012,7 @@ def main(page: ft.Page):
         try:
             if video_player:
                 await video_player.pause()
-            else:
+            elif audio_player:
                 await audio_player.pause()
         except Exception:
             pass
@@ -6022,39 +6022,80 @@ def main(page: ft.Page):
             page.update()
         await actualizar_notificacion_bloqueo()
 
-    async def _vigilar_desconexion_bluetooth():
-        """Detecta la pausa nativa de Android (AUDIO_BECOMING_NOISY) y el estado de audio."""
-        ultima_pos_visto = -1
-        ticks_congelados = 0
+    def _registrar_listener_bluetooth_nativo():
+        """Registra AudioDeviceCallback en Android (HyperOS / Poco F7 Ultra) para detectar desconexión BT."""
+        nonlocal _audio_manager_android, _bt_device_callback
+        if not es_android:
+            return False
+        try:
+            from jnius import autoclass, PythonJavaClass, java_method
 
-        while True:
-            await asyncio.sleep(0.35)
-            if not esta_reproduciendo or pausado_por_usuario or cambiando_pista:
-                ultima_pos_visto = -1
-                ticks_congelados = 0
-                continue
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Context = autoclass("android.content.Context")
+            Handler = autoclass("android.os.Handler")
+            Looper = autoclass("android.os.Looper")
 
-            # 1. Comprobar si ExoPlayer fue pausado por Android (AUDIO_BECOMING_NOISY)
-            if video_player:
-                try:
-                    jugando = await video_player.is_playing()
-                    if jugando is False:
-                        await _pausar_por_desconexion_auriculares()
-                        continue
-                except Exception:
+            # Tipos de dispositivo Bluetooth en Android AudioDeviceInfo:
+            # 7 = TYPE_BLUETOOTH_SCO, 8 = TYPE_BLUETOOTH_A2DP, 26 = TYPE_BLE_HEADSET, 27 = TYPE_BLE_SPEAKER
+            TIPOS_BT = {7, 8, 26, 27, 30}
+
+            class BluetoothAudioDeviceCallback(PythonJavaClass):
+                __javainterfaces__ = ["android/media/AudioDeviceCallback"]
+                __javacontext__ = "app"
+
+                @java_method("([Landroid/media/AudioDeviceInfo;)V")
+                def onAudioDevicesAdded(self, addedDevices):
                     pass
 
-            # 2. Respaldo si el reloj de reproducción se congela al desconectar el Bluetooth
-            pos_actual = int(slider_progreso.value or 0)
-            if lbl_tiempo.value != "EN DIRECTO" and slider_progreso.max > 0:
-                if pos_actual == ultima_pos_visto and pos_actual > 0:
-                    ticks_congelados += 1
-                    if ticks_congelados >= 3:
-                        ticks_congelados = 0
-                        await _pausar_por_desconexion_auriculares()
-                else:
-                    ticks_congelados = 0
-                    ultima_pos_visto = pos_actual
+                @java_method("([Landroid/media/AudioDeviceInfo;)V")
+                def onAudioDevicesRemoved(self, removedDevices):
+                    try:
+                        for dev in removedDevices:
+                            if dev.getType() in TIPOS_BT:
+                                page.run_task(_pausar_por_desconexion_auriculares)
+                                break
+                    except Exception:
+                        pass
+
+            activity = PythonActivity.mActivity
+            _audio_manager_android = activity.getSystemService(Context.AUDIO_SERVICE)
+            _bt_device_callback = BluetoothAudioDeviceCallback()
+            _audio_manager_android.registerAudioDeviceCallback(
+                _bt_device_callback, Handler(Looper.getMainLooper())
+            )
+            return True
+        except Exception:
+            return False
+
+    async def _vigilar_desconexion_bluetooth():
+        """Detecta la desconexión física de los auriculares Bluetooth sin interferir al bloquear pantalla."""
+        if _registrar_listener_bluetooth_nativo():
+            return
+
+        # Respaldo si jnius no está presente en el paquete: consultar AudioManager.getDevices(GET_DEVICES_OUTPUTS)
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Context = autoclass("android.content.Context")
+            am = PythonActivity.mActivity.getSystemService(Context.AUDIO_SERVICE)
+            TIPOS_BT = {7, 8, 26, 27, 30}
+
+            def _bt_conectado():
+                for d in am.getDevices(2):  # 2 = GET_DEVICES_OUTPUTS
+                    if d.getType() in TIPOS_BT:
+                        return True
+                return False
+
+            estaba_bt = _bt_conectado()
+            while True:
+                await asyncio.sleep(0.5)
+                ahora_bt = _bt_conectado()
+                if estaba_bt and not ahora_bt and esta_reproduciendo and not pausado_por_usuario:
+                    await _pausar_por_desconexion_auriculares()
+                estaba_bt = ahora_bt
+        except Exception:
+            pass
+
 
 
 
