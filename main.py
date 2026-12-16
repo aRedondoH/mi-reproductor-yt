@@ -342,17 +342,30 @@ def main(page: ft.Page):
             respect_silence=False,
         )
 
-    audio_player = fta.Audio(
-        autoplay=False,
-        release_mode=fta.ReleaseMode.STOP,
-        context=audio_context,
-        on_position_change=on_position_changed,
-        on_duration_change=on_duration_changed,
-        on_state_change=on_state_changed,
-    )
+    audio_player = None
+    if not ftv:
+        try:
+            audio_context = fta.AudioContext(
+                focus=fta.AudioFocus.GAIN,
+                respect_silence=False,
+                stay_awake=True,
+            )
+        except TypeError:
+            audio_context = fta.AudioContext(
+                focus=fta.AudioFocus.GAIN,
+                respect_silence=False,
+            )
 
+        audio_player = fta.Audio(
+            autoplay=False,
+            release_mode=fta.ReleaseMode.STOP,
+            context=audio_context,
+            on_position_change=on_position_changed,
+            on_duration_change=on_duration_changed,
+            on_state_change=on_state_changed,
+        )
+        page.services.append(audio_player) if hasattr(page, "services") else page.overlay.append(audio_player)
 
-    page.services.append(audio_player) if hasattr(page, "services") else page.overlay.append(audio_player)
 
     videos_yt_actuales = []
     indice_video_yt = -1
@@ -1514,10 +1527,9 @@ def main(page: ft.Page):
         await siguiente_cancion(None, auto=True)
 
 
-
     video_player = ftv.Video(
         playlist=[],
-        playlist_mode=ftv.PlaylistMode.NONE,  # <-- EVITA EL LOOP NATIVO
+        playlist_mode=ftv.PlaylistMode.NONE,
         aspect_ratio=16 / 9,
         autoplay=True,
         expand=True,
@@ -1526,6 +1538,7 @@ def main(page: ft.Page):
         on_duration_change=on_video_duration_change,
         on_complete=on_video_complete,
     ) if ftv else None
+
 
 
     lbl_video_mini = ft.Text("", size=12, weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
@@ -6010,25 +6023,26 @@ def main(page: ft.Page):
         ticks_congelados = 0
 
         while True:
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.35)
             if not esta_reproduciendo or pausado_por_usuario or cambiando_pista:
                 ultima_pos_visto = -1
                 ticks_congelados = 0
                 continue
 
-            # 1. Comprobar si ExoPlayer fue pausado por el sistema (AUDIO_BECOMING_NOISY)
+            # 1. Comprobar si ExoPlayer fue pausado por Android (AUDIO_BECOMING_NOISY)
             if video_player:
                 try:
-                    if await video_player.is_playing() is False:
+                    jugando = await video_player.is_playing()
+                    if jugando is False:
                         await _pausar_por_desconexion_auriculares()
                         continue
                 except Exception:
                     pass
 
-            # 2. Respaldo: detectar si el tiempo de reproducción dejó de avanzar por desconexión
+            # 2. Respaldo si el reloj de reproducción se congela al desconectar el Bluetooth
             pos_actual = int(slider_progreso.value or 0)
             if lbl_tiempo.value != "EN DIRECTO" and slider_progreso.max > 0:
-                if pos_actual == ultima_pos_visto:
+                if pos_actual == ultima_pos_visto and pos_actual > 0:
                     ticks_congelados += 1
                     if ticks_congelados >= 3:
                         ticks_congelados = 0
@@ -6036,6 +6050,7 @@ def main(page: ft.Page):
                 else:
                     ticks_congelados = 0
                     ultima_pos_visto = pos_actual
+
 
 
 
