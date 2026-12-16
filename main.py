@@ -1843,9 +1843,11 @@ def main(page: ft.Page):
                 if fila_cabecera_video.visible:
                     configurar_modo_visual_video(False)
                     page.update()
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.35)
                 try:
-                    await video_player.play()
+                    # Solo reanudar si el usuario no pausó y los auriculares siguen conectados
+                    if esta_reproduciendo and not pausado_por_usuario and await video_player.is_playing():
+                        await video_player.play()
                 except Exception:
                     pass
         elif e.state == ft.AppLifecycleState.RESUME:
@@ -1854,6 +1856,7 @@ def main(page: ft.Page):
                 page.update()
             except Exception:
                 pass
+
 
 
 
@@ -5982,94 +5985,58 @@ def main(page: ft.Page):
 
     _audio_manager_android = None
 
-
-    def _hay_cascos_bluetooth_conectados():
-        """Detecta en Android (sin root ni jnius) si hay auriculares Bluetooth conectados."""
-        if not os.path.exists("/storage/emulated/0"):
-            return None
-        import subprocess
-        # 1. Consultar media_router de Android (accesible para apps normales sin root)
+    async def _pausar_por_desconexion_auriculares():
+        nonlocal esta_reproduciendo, pausado_por_usuario
+        if not esta_reproduciendo:
+            return
+        pausado_por_usuario = True
+        esta_reproduciendo = False
         try:
-            out_mr = subprocess.check_output(
-                ["dumpsys", "media_router"],
-                timeout=1.2,
-                stderr=subprocess.DEVNULL,
-            ).decode("utf-8", errors="ignore")
-            for linea in out_mr.splitlines():
-                l_low = linea.lower()
-                if "mselectedroute" in l_low or "bluetooth" in l_low:
-                    if ("bluetooth" in l_low or "a2dp" in l_low) and "none" not in l_low and "null" not in l_low:
-                        return True
-            if "mSelectedRoute" in out_mr:
-                return False
+            if video_player:
+                await video_player.pause()
+            else:
+                await audio_player.pause()
         except Exception:
             pass
-
-        # 2. Consultar estado del servicio bluetooth_manager
-        try:
-            out_bt = subprocess.check_output(
-                ["dumpsys", "bluetooth_manager"],
-                timeout=1.2,
-                stderr=subprocess.DEVNULL,
-            ).decode("utf-8", errors="ignore")
-            if "mEnable: false" in out_bt:
-                return False
-            for linea in out_bt.splitlines():
-                if "A2dpService" in linea or "HeadsetService" in linea or "LeAudioService" in linea:
-                    if "CONNECTED" in linea and "DISCONNECTED" not in linea:
-                        return True
-            if "BluetoothManager" in out_bt:
-                return False
-        except Exception:
-            pass
-
-        return None
+        btn_play_pause.icon = ft.Icons.PLAY_ARROW
+        btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+        if not app_en_segundo_plano:
+            page.update()
+        await actualizar_notificacion_bloqueo()
 
     async def _vigilar_desconexion_bluetooth():
-        """Pausa automáticamente la reproducción al quitarse o guardar los cascos Bluetooth en la caja."""
-        nonlocal esta_reproduciendo, pausado_por_usuario
-        estaba_conectado = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
+        """Detecta la pausa nativa de Android (AUDIO_BECOMING_NOISY) y el estado de audio."""
+        ultima_pos_visto = -1
+        ticks_congelados = 0
+
         while True:
-            await asyncio.sleep(1.0)
-            if not esta_reproduciendo or pausado_por_usuario:
-                estaba_conectado = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
+            await asyncio.sleep(0.6)
+            if not esta_reproduciendo or pausado_por_usuario or cambiando_pista:
+                ultima_pos_visto = -1
+                ticks_congelados = 0
                 continue
 
-            conectado_ahora = await asyncio.to_thread(_hay_cascos_bluetooth_conectados)
-
-            # Detectar desconexión al meter los cascos en la caja
-            if estaba_conectado is True and conectado_ahora is False:
-                pausado_por_usuario = True
-                esta_reproduciendo = False
-                try:
-                    if video_player:
-                        await video_player.pause()
-                    else:
-                        await audio_player.pause()
-                except Exception:
-                    pass
-                btn_play_pause.icon = ft.Icons.PLAY_ARROW
-                btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
-                if not app_en_segundo_plano:
-                    page.update()
-                await actualizar_notificacion_bloqueo()
-
-            if conectado_ahora is not None:
-                estaba_conectado = conectado_ahora
-
-            # Sincronizar si el motor nativo fue pausado por el sistema operativo
-            if video_player and esta_reproduciendo and not pausado_por_usuario:
+            # 1. Comprobar si ExoPlayer fue pausado por el sistema (AUDIO_BECOMING_NOISY)
+            if video_player:
                 try:
                     if await video_player.is_playing() is False:
-                        pausado_por_usuario = True
-                        esta_reproduciendo = False
-                        btn_play_pause.icon = ft.Icons.PLAY_ARROW
-                        btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
-                        if not app_en_segundo_plano:
-                            page.update()
-                        await actualizar_notificacion_bloqueo()
+                        await _pausar_por_desconexion_auriculares()
+                        continue
                 except Exception:
                     pass
+
+            # 2. Respaldo: detectar si el tiempo de reproducción dejó de avanzar por desconexión
+            pos_actual = int(slider_progreso.value or 0)
+            if lbl_tiempo.value != "EN DIRECTO" and slider_progreso.max > 0:
+                if pos_actual == ultima_pos_visto:
+                    ticks_congelados += 1
+                    if ticks_congelados >= 3:
+                        ticks_congelados = 0
+                        await _pausar_por_desconexion_auriculares()
+                else:
+                    ticks_congelados = 0
+                    ultima_pos_visto = pos_actual
+
 
 
 
