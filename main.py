@@ -342,8 +342,9 @@ def main(page: ft.Page):
             respect_silence=False,
         )
 
+    es_android = os.path.exists("/storage/emulated/0")
     audio_player = None
-    if not ftv:
+    if not ftv or not es_android:
         try:
             audio_context = fta.AudioContext(
                 focus=fta.AudioFocus.GAIN,
@@ -365,6 +366,8 @@ def main(page: ft.Page):
             on_state_change=on_state_changed,
         )
         page.services.append(audio_player) if hasattr(page, "services") else page.overlay.append(audio_player)
+
+
 
 
     videos_yt_actuales = []
@@ -1537,7 +1540,9 @@ def main(page: ft.Page):
         on_position_change=on_video_position_change,
         on_duration_change=on_video_duration_change,
         on_complete=on_video_complete,
-    ) if ftv else None
+    ) if (ftv and es_android) else None
+
+
 
 
 
@@ -6137,7 +6142,8 @@ def main(page: ft.Page):
         # page.run_task(cargar_radios)
         # if await prefs.get("spotify_sp_dc"):
             # page.run_task(cargar_playlists_spotify)
-        page.run_task(_vigilar_desconexion_bluetooth)       
+        if es_android:
+            page.run_task(_vigilar_desconexion_bluetooth)       
         page.run_task(cargar_radios)
         if await _leer_sp_dc_guardado():
             lbl_estado_spotify.value = "Reconectando con Spotify..."
