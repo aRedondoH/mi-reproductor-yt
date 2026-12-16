@@ -1726,10 +1726,9 @@ def main(page: ft.Page):
 
 
 
-    async def reproducir_video_youtube(video_url, titulo, idx_lista=None):
+    async def reproducir_video_youtube(video_url, titulo, idx_lista=None, _intentos_fallidos=0):
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual
         nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, cambiando_pista, ignorar_estados_hasta
-
 
         indice_actual = -1
         url_stream_actual = video_url
@@ -1750,11 +1749,33 @@ def main(page: ft.Page):
             actualizar_vista_coche()
         page.update()
 
+        async def _saltar_si_falla(motivo):
+            nonlocal cambiando_pista, indice_video_yt
+            cambiando_pista = False
+            max_saltos = min(5, len(videos_yt_actuales)) if videos_yt_actuales else 0
+            if videos_yt_actuales and len(videos_yt_actuales) > 1 and (_intentos_fallidos + 1) < max_saltos:
+                status_busqueda.value = f"Error en '{titulo[:25]}', saltando a la siguiente..."
+                page.update()
+                await asyncio.sleep(0.4)
+                if modo_aleatorio:
+                    candidatos = [i for i in range(len(videos_yt_actuales)) if i != indice_video_yt]
+                    siguiente_idx = random.choice(candidatos)
+                else:
+                    siguiente_idx = (indice_video_yt + 1) % len(videos_yt_actuales)
+                indice_video_yt = siguiente_idx
+                v_sig, tit_sig = videos_yt_actuales[indice_video_yt]
+                await reproducir_video_youtube(
+                    v_sig, tit_sig, idx_lista=indice_video_yt, _intentos_fallidos=_intentos_fallidos + 1
+                )
+            else:
+                lbl_cancion_actual.value = "Error al reproducir"
+                status_busqueda.value = f"Error: {motivo[:65]}"
+                page.update()
+
         try:
             stream_url, titulo_real = await obtener_archivo_cache_yt(video_url)
             if not stream_url:
-                status_busqueda.value = "No se pudo obtener el audio."
-                page.update()
+                await _saltar_si_falla("No se pudo obtener el audio.")
                 return
 
             titulo_final = titulo_real or titulo
@@ -1771,7 +1792,6 @@ def main(page: ft.Page):
                     configurar_modo_visual_video(False)
                     modo_video_yt = True
 
-
                     idx_relativo = indice_video_yt - base_idx_stream_nativa
                     if playlist_stream_cargada and 0 <= idx_relativo < len(video_player.playlist or []):
                         await video_player.jump_to(idx_relativo)
@@ -1784,7 +1804,6 @@ def main(page: ft.Page):
                         await asyncio.sleep(0.1)
                         await video_player.jump_to(0)
                         await video_player.play()
-
 
                     if pitch_porcentaje != 0.0:
                         _aplicar_pitch_al_motor()
@@ -1811,11 +1830,9 @@ def main(page: ft.Page):
             page.run_task(precargar_siguiente_yt)
 
         except Exception as err:
-            cambiando_pista = False
-            lbl_cancion_actual.value = "Error al reproducir"
             msg_err = str(err) or type(err).__name__
-            status_busqueda.value = f"Error: {msg_err[:65]}"
-            page.update()
+            await _saltar_si_falla(msg_err)
+
 
 
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
@@ -2375,11 +2392,54 @@ def main(page: ft.Page):
         run_spacing=10,
         padding=10,
     )
+    
     radio_actual_url = None
     radio_actual_nombre = ""
     radio_proxy_token = 0
     radio_proxy_servidor = None
     lbl_estado_radio = ft.Text("Selecciona categoría o busca una emisora", size=12, color=ft.Colors.GREY_400)
+
+    ruta_radios_fav = os.path.join(raiz_assets, ".radios_favoritas.json")
+    radios_favoritas = {}
+
+    def _cargar_radios_favoritas_disco():
+        nonlocal radios_favoritas
+        if os.path.isfile(ruta_radios_fav):
+            try:
+                with open(ruta_radios_fav, "r", encoding="utf-8") as f:
+                    datos = json.load(f)
+                    if isinstance(datos, dict):
+                        radios_favoritas = datos
+            except Exception:
+                radios_favoritas = {}
+
+    def _guardar_radios_favoritas_disco():
+        try:
+            with open(ruta_radios_fav, "w", encoding="utf-8") as f:
+                json.dump(radios_favoritas, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    _cargar_radios_favoritas_disco()
+
+    def toggle_favorita_radio(nombre, stream, favicon):
+        if stream in radios_favoritas:
+            radios_favoritas.pop(stream, None)
+            lbl_estado_radio.value = f"Quitada de favoritas: {nombre}"
+        else:
+            radios_favoritas[stream] = {
+                "name": nombre,
+                "url_resolved": stream,
+                "favicon": favicon or "",
+            }
+            lbl_estado_radio.value = f"⭐ Añadida a favoritas: {nombre}"
+        _guardar_radios_favoritas_disco()
+
+        if dd_categoria_radio.value == "FAVORITAS":
+            page.run_task(cargar_radios, "", "FAVORITAS")
+        else:
+            actualizar_resaltado_radios()
+            page.update()
 
     dd_categoria_radio = ft.Dropdown(
         label="Categoría (Top 15)",
@@ -2389,6 +2449,7 @@ def main(page: ft.Page):
         border=ft.OutlineInputBorder(border_radius=10),
         options=[
             ft.dropdown.Option("", "🇪🇸 Top España"),
+            ft.dropdown.Option("FAVORITAS", "⭐ Mis Favoritas"),
             ft.dropdown.Option("pop", "🎵 Pop"),
             ft.dropdown.Option("rock", "🎸 Rock"),
             ft.dropdown.Option("techno", "🔊 Techno"),
@@ -2409,7 +2470,7 @@ def main(page: ft.Page):
         ],
         on_select=lambda e: page.run_task(cargar_radios, "", e.control.value),
     )
-
+    
     txt_buscar_radio = ft.TextField(
         hint_text="Buscar emisora (ej. Rock FM, Los 40...)",
         expand=True,
@@ -2419,11 +2480,15 @@ def main(page: ft.Page):
         on_submit=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
     )
 
+
+    
+
     def actualizar_resaltado_radios():
         for tarjeta in lista_radios_ui.controls:
             if not isinstance(tarjeta, ft.Container) or not tarjeta.data:
                 continue
             es_activa = (tarjeta.data == radio_actual_url)
+            es_fav = (tarjeta.data in radios_favoritas)
             tarjeta.border = ft.Border.all(
                 2 if es_activa else 1,
                 ft.Colors.AMBER_300 if es_activa else ft.Colors.GREY_800,
@@ -2432,9 +2497,15 @@ def main(page: ft.Page):
             col = tarjeta.content
             if isinstance(col, ft.Column) and col.controls:
                 stack_logo = col.controls[0].content
-                if isinstance(stack_logo, ft.Stack) and len(stack_logo.controls) > 1:
-                    stack_logo.controls[1].visible = es_activa
-
+                if isinstance(stack_logo, ft.Stack):
+                    if len(stack_logo.controls) > 1:
+                        stack_logo.controls[1].visible = es_activa
+                    if len(stack_logo.controls) > 2:
+                        btn_fav = stack_logo.controls[2]
+                        btn_fav.icon = ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED
+                        btn_fav.icon_color = ft.Colors.AMBER_300 if es_fav else ft.Colors.GREY_400
+                        
+                        
     def _resolver_url_stream_directa(url_raw, ctx):
         """Si la radio devuelve un archivo .m3u o .pls, extrae la URL real de audio."""
         try:
@@ -2457,8 +2528,7 @@ def main(page: ft.Page):
         import collections
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        # Guardamos tuplas (indice_secuencia, bytes) para que si ExoPlayer reconecta no pierda el hilo
-        historial_chunks = collections.deque(maxlen=400)  # ~1.6 MB de colchón
+        historial_chunks = collections.deque(maxlen=400)
         condicion = threading.Condition()
         content_type_holder = ["audio/mpeg"]
         primer_bloque_listo = threading.Event()
@@ -2531,7 +2601,6 @@ def main(page: ft.Page):
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
 
-                # Empezar desde los últimos ~256 KB disponibles (64 bloques) para tener colchón inmediato sin repetir lo viejo
                 with condicion:
                     ultimo_seq_leido = historial_chunks[max(0, len(historial_chunks) - 64)][0] - 1 if historial_chunks else 0
 
@@ -2572,12 +2641,10 @@ def main(page: ft.Page):
 
         return servidor, f"http://127.0.0.1:{puerto}/stream.mp3"
 
-
     async def reproducir_radio(nombre, stream_url):
         nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
         nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor
 
-        # Invalidar al instante cualquier petición de radio anterior
         radio_proxy_token += 1
         mi_token_radio = radio_proxy_token
 
@@ -2591,7 +2658,6 @@ def main(page: ft.Page):
         if modo_video_yt:
             await cerrar_reproductor_video()
 
-        # Apagar el servidor anterior en un hilo aparte para no bloquear nunca la interfaz
         if radio_proxy_servidor:
             srv_viejo = radio_proxy_servidor
             radio_proxy_servidor = None
@@ -2605,7 +2671,6 @@ def main(page: ft.Page):
             _crear_stream_con_buffer_metro, stream_url, mi_token_radio
         )
 
-        # Si el usuario pulsó otra radio mientras esta conectaba, abortar silenciosamente
         if mi_token_radio != radio_proxy_token:
             if srv_nuevo:
                 threading.Thread(target=srv_nuevo.shutdown, daemon=True).start()
@@ -2654,10 +2719,6 @@ def main(page: ft.Page):
             registrar_en_historial(f"📻 {nombre}", "radio", stream_url)
             await actualizar_notificacion_bloqueo(titulo_custom=f"📻 {nombre}")
 
-
-
-        
-        
     async def configurar_token_audd(e=None):
         token_actual = await prefs.get("audd_api_token") or ""
         txt_token = ft.TextField(
@@ -2704,6 +2765,9 @@ def main(page: ft.Page):
             dlg_tok.open = True
             page.update()
 
+
+
+
     async def cargar_radios(filtro="", categoria=""):
         lista_radios_ui.controls = [
             ft.Container(
@@ -2715,6 +2779,9 @@ def main(page: ft.Page):
         page.update()
 
         def _fetch_radios():
+            if categoria == "FAVORITAS":
+                return list(radios_favoritas.values())
+
             params = {
                 "hidebroken": "true",
                 "lastcheckok": "1",
@@ -2765,6 +2832,7 @@ def main(page: ft.Page):
                     continue
 
                 es_activa = (stream == radio_actual_url)
+                es_fav = (stream in radios_favoritas)
                 icono_emisora = (
                     ft.Image(src=favicon, width=54, height=54, fit=ft.BoxFit.CONTAIN, border_radius=10)
                     if favicon.startswith("http")
@@ -2780,6 +2848,18 @@ def main(page: ft.Page):
                     bgcolor=ft.Colors.AMBER_300,
                     alignment=ft.Alignment.CENTER,
                     content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=13, color=ft.Colors.BLACK),
+                )
+                btn_estrella = ft.IconButton(
+                    icon=ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED,
+                    icon_size=18,
+                    icon_color=ft.Colors.AMBER_300 if es_fav else ft.Colors.GREY_400,
+                    tooltip="Añadir o quitar de favoritas",
+                    padding=0,
+                    width=24,
+                    height=24,
+                    left=-2,
+                    top=-2,
+                    on_click=lambda e, n=nombre, u=stream, fav=favicon: toggle_favorita_radio(n, u, fav),
                 )
                 items.append(
                     ft.Container(
@@ -2807,6 +2887,7 @@ def main(page: ft.Page):
                                     content=ft.Stack([
                                         ft.Container(alignment=ft.Alignment.CENTER, content=icono_emisora),
                                         badge_sonando,
+                                        btn_estrella,
                                     ]),
                                 ),
                                 ft.Text(
@@ -2821,12 +2902,24 @@ def main(page: ft.Page):
                         ),
                     )
                 )
-            lista_radios_ui.controls = items if items else [ft.Text("No se encontraron emisoras.", color=ft.Colors.GREY_400)]
-            if categoria:
+            if items:
+                lista_radios_ui.controls = items
+            elif categoria == "FAVORITAS":
+                lista_radios_ui.controls = [
+                    ft.Text("Aún no tienes emisoras favoritas. Pulsa ★ en cualquier radio para guardarla.", color=ft.Colors.GREY_400)
+                ]
+            else:
+                lista_radios_ui.controls = [ft.Text("No se encontraron emisoras.", color=ft.Colors.GREY_400)]
+
+            if categoria == "FAVORITAS":
+                lbl_estado_radio.value = f"⭐ {len(items)} emisoras favoritas"
+            elif categoria:
                 lbl_estado_radio.value = f"Top {len(items)} emisoras de {categoria.upper()}"
         except Exception as ex:
             lista_radios_ui.controls = [ft.Text(f"Error cargando emisoras: {ex}", color=ft.Colors.RED_400)]
         page.update()
+
+
 
     async def detectar_cancion_radio(e=None):
         if not radio_actual_url:
