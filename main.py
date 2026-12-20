@@ -263,9 +263,6 @@ def main(page: ft.Page):
         if not arrastrando_slider and slider_progreso.max > 0:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
-            # La transición también debe comprobarse en el motor de audio.
-            # Esta función se define más abajo, pero el callback solo se ejecuta
-            # cuando la interfaz ya terminó de inicializarse.
             _comprobar_transicion_global(pos_ms)
             ahora = time.monotonic()
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
@@ -273,12 +270,19 @@ def main(page: ft.Page):
                 page.run_task(guardar_estado_reproduccion, pos_ms)
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
-            if tabs.selected_index == 7:
-                slider_progreso_coche.max = slider_progreso.max
-                slider_progreso_coche.value = slider_progreso.value
-                lbl_tiempo_coche.value = lbl_tiempo.value
             if not app_en_segundo_plano:
-                page.update()
+                try:
+                    slider_progreso.update()
+                    lbl_tiempo.update()
+                    if tabs.selected_index == 7:
+                        slider_progreso_coche.max = slider_progreso.max
+                        slider_progreso_coche.value = slider_progreso.value
+                        lbl_tiempo_coche.value = lbl_tiempo.value
+                        slider_progreso_coche.update()
+                        lbl_tiempo_coche.update()
+                except Exception:
+                    pass
+
 
 
 
@@ -407,7 +411,9 @@ def main(page: ft.Page):
     
     async def reproducir_indice(indice):
         nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada, playlist_stream_cargada
-        
+        await detener_radio_activa()
+
+    
 
         if not en_transicion_global:
             transicion_programada = False
@@ -1494,12 +1500,19 @@ def main(page: ft.Page):
                 page.run_task(guardar_estado_reproduccion, pos_ms)
             if panel_lyrics_abierto and lineas_lrc_actuales:
                 actualizar_resaltado_lyrics(pos_ms)
-            if tabs.selected_index == 7:
-                slider_progreso_coche.max = slider_progreso.max
-                slider_progreso_coche.value = slider_progreso.value
-                lbl_tiempo_coche.value = lbl_tiempo.value
             if not app_en_segundo_plano:
-                page.update()
+                try:
+                    slider_progreso.update()
+                    lbl_tiempo.update()
+                    if tabs.selected_index == 7:
+                        slider_progreso_coche.max = slider_progreso.max
+                        slider_progreso_coche.value = slider_progreso.value
+                        lbl_tiempo_coche.value = lbl_tiempo.value
+                        slider_progreso_coche.update()
+                        lbl_tiempo_coche.update()
+                except Exception:
+                    pass
+
 
 
 
@@ -1615,7 +1628,6 @@ def main(page: ft.Page):
         ahora = time.monotonic()
         if url_objetivo in cache_streams_yt:
             src_cache, tit_cache, expira = cache_streams_yt[url_objetivo]
-            # Comprobar que el archivo sigue existiendo en disco y no caducó
             ruta_real = os.path.join(raiz_assets, src_cache.lstrip("/")) if src_cache.startswith("/.stream_cache") else src_cache
             if ahora < expira and os.path.isfile(ruta_real):
                 return src_cache, tit_cache
@@ -1624,48 +1636,107 @@ def main(page: ft.Page):
         os.makedirs(carpeta_cache, exist_ok=True)
         try:
             archivos_c = sorted(
-                [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache)],
+                [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache) if os.path.isfile(os.path.join(carpeta_cache, f))],
                 key=os.path.getmtime,
             )
-            for viejo in archivos_c[:-25]:
+            tamano_total = sum(os.path.getsize(f) for f in archivos_c)
+            limite_bytes = 600 * 1024 * 1024
+            while archivos_c and (tamano_total > limite_bytes or len(archivos_c) > 25):
+                viejo = archivos_c.pop(0)
+                tamano_total -= os.path.getsize(viejo)
                 os.remove(viejo)
         except Exception:
             pass
 
-        opts = {
-            "format": "bestaudio[ext=m4a]/best[ext=mp4]/bestaudio/best",
-            "quiet": True,
-            "no_warnings": True,
-            "nocheckcertificate": True,
-            "noplaylist": True,
-            "default_search": "ytsearch1",
-            "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url_objetivo, download=True)
-            if info and "entries" in info:
-                entries = [e for e in (info.get("entries") or []) if e]
-                if not entries:
-                    return None, ""
-                info = entries[0]
+        listo_25_event = threading.Event()
+        resultado_parcial = [None, ""]
+        fallo_descarga = [False]
 
-            ruta_local = ydl.prepare_filename(info)
-            if not os.path.isfile(ruta_local):
-                vid_id = info.get("id") or ""
-                for f in os.listdir(carpeta_cache):
-                    if vid_id and vid_id in f:
-                        ruta_local = os.path.join(carpeta_cache, f)
-                        break
+        def _hook_progreso(d):
+            if d.get("status") == "downloading":
+                descargado = d.get("downloaded_bytes") or 0
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                ruta_tmp = d.get("tmpfilename") or d.get("filename") or ""
+                # Arrancar al llegar al 10% (mínimo 180 KB para asegurar cabecera de audio válida)
+                umbral = max(184320, int(total * 0.10)) if total > 0 else 220000
+                if descargado >= umbral and ruta_tmp and os.path.isfile(ruta_tmp):
+                    info_d = d.get("info_dict") or {}
+                    tit = info_d.get("title") or ""
+                    src = (
+                        ruta_tmp
+                        if os.path.exists("/storage/emulated/0")
+                        else f"/.stream_cache/{os.path.basename(ruta_tmp)}"
+                    )
+                    resultado_parcial[0] = src
+                    resultado_parcial[1] = tit
+                    listo_25_event.set()
+            elif d.get("status") == "finished":
+                ruta_fin = d.get("filename") or ""
+                info_d = d.get("info_dict") or {}
+                tit = info_d.get("title") or ""
+                if ruta_fin and os.path.isfile(ruta_fin):
+                    src = (
+                        ruta_fin
+                        if os.path.exists("/storage/emulated/0")
+                        else f"/.stream_cache/{os.path.basename(ruta_fin)}"
+                    )
+                    resultado_parcial[0] = src
+                    resultado_parcial[1] = tit
+                    cache_streams_yt[url_objetivo] = (src, tit, time.monotonic() + 14400)
+                listo_25_event.set()
 
-            nombre_archivo = os.path.basename(ruta_local)
-            src_reproductor = (
-                ruta_local
-                if os.path.exists("/storage/emulated/0")
-                else f"/.stream_cache/{nombre_archivo}"
-            )
-            titulo_real = info.get("title", "")
-            cache_streams_yt[url_objetivo] = (src_reproductor, titulo_real, time.monotonic() + 14400)
-            return src_reproductor, titulo_real
+
+        def _worker_ytdlp():
+            opts = {
+                "format": "bestaudio[ext=webm]/bestaudio[ext=opus]/bestaudio[ext=m4a]/bestaudio/best",
+                "quiet": True,
+                "no_warnings": True,
+                "nocheckcertificate": True,
+                "noplaylist": True,
+                "nopart": False,
+                "socket_timeout": 8,
+                "retries": 2,
+                "default_search": "ytsearch1",
+                "progress_hooks": [_hook_progreso],
+                "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
+            }
+
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url_objetivo, download=True)
+                    if info and "entries" in info:
+                        entries = [e for e in (info.get("entries") or []) if e]
+                        info = entries[0] if entries else None
+                    if info:
+                        ruta_local = ydl.prepare_filename(info)
+                        if not os.path.isfile(ruta_local):
+                            vid_id = info.get("id") or ""
+                            for f in os.listdir(carpeta_cache):
+                                if vid_id and vid_id in f and not f.endswith(".part"):
+                                    ruta_local = os.path.join(carpeta_cache, f)
+                                    break
+                        if os.path.isfile(ruta_local):
+                            src_final = (
+                                ruta_local
+                                if os.path.exists("/storage/emulated/0")
+                                else f"/.stream_cache/{os.path.basename(ruta_local)}"
+                            )
+                            tit_final = info.get("title", "")
+                            cache_streams_yt[url_objetivo] = (src_final, tit_final, time.monotonic() + 14400)
+                            if not resultado_parcial[0]:
+                                resultado_parcial[0] = src_final
+                                resultado_parcial[1] = tit_final
+            except Exception:
+                fallo_descarga[0] = True
+            finally:
+                listo_25_event.set()
+
+        threading.Thread(target=_worker_ytdlp, daemon=True).start()
+        listo_25_event.wait(timeout=15.0)
+        return resultado_parcial[0], resultado_parcial[1]
+
+
+
 
     async def obtener_archivo_cache_yt(url_objetivo):
         # Si ya se está precargando esta misma canción en segundo plano, esperar a esa tarea en vez de duplicarla
@@ -1750,6 +1821,8 @@ def main(page: ft.Page):
     async def reproducir_video_youtube(video_url, titulo, idx_lista=None, _intentos_fallidos=0):
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual
         nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, cambiando_pista, ignorar_estados_hasta
+        await detener_radio_activa()
+
 
         indice_actual = -1
         url_stream_actual = video_url
@@ -1819,12 +1892,17 @@ def main(page: ft.Page):
                         await video_player.play()
                     else:
                         base_idx_stream_nativa = max(0, indice_video_yt)
+                        try:
+                            await video_player.pause()
+                        except Exception:
+                            pass
                         video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
                         playlist_stream_cargada = True
                         video_player.update()
                         await asyncio.sleep(0.1)
                         await video_player.jump_to(0)
                         await video_player.play()
+
 
                     if pitch_porcentaje != 0.0:
                         _aplicar_pitch_al_motor()
@@ -2683,6 +2761,44 @@ def main(page: ft.Page):
         return servidor, f"http://127.0.0.1:{puerto}/stream.mp3"
 
 
+    async def detener_radio_activa():
+        nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor, ignorar_estados_hasta, esta_reproduciendo
+        if not radio_actual_url and not radio_proxy_servidor:
+            return
+        ignorar_estados_hasta = time.monotonic() + 2.0
+        radio_proxy_token += 1
+        radio_actual_url = None
+        radio_actual_nombre = ""
+        esta_reproduciendo = False
+        if lbl_tiempo.value == "EN DIRECTO":
+            lbl_tiempo.value = "00:00 / 00:00"
+        try:
+            if video_player:
+                await video_player.pause()
+            elif audio_player:
+                await audio_player.pause()
+        except Exception:
+            pass
+        if radio_proxy_servidor:
+            srv_viejo = radio_proxy_servidor
+            radio_proxy_servidor = None
+            def _cerrar_srv(srv):
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=_cerrar_srv, args=(srv_viejo,), daemon=True).start()
+        try:
+            actualizar_resaltado_radios()
+        except Exception:
+            pass
+
+
+
+
+
+
     async def reproducir_radio(nombre, stream_url):
         nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
         nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor
@@ -2703,7 +2819,14 @@ def main(page: ft.Page):
         if radio_proxy_servidor:
             srv_viejo = radio_proxy_servidor
             radio_proxy_servidor = None
-            threading.Thread(target=srv_viejo.shutdown, daemon=True).start()
+            def _cerrar_srv_radio(srv):
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            threading.Thread(target=_cerrar_srv_radio, args=(srv_viejo,), daemon=True).start()
+
 
         lbl_estado_radio.value = f"Conectando: {nombre}..."
         actualizar_resaltado_radios()
@@ -5644,6 +5767,7 @@ def main(page: ft.Page):
             curr_txt.weight = ft.FontWeight.BOLD
             curr_txt.size = 15
             indice_linea_lrc = nuevo_idx
+            lista_lyrics_ui.update()
             try:
                 lista_lyrics_ui.scroll_to(key=f"lyr_{nuevo_idx}", duration=250)
             except Exception:
