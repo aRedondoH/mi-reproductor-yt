@@ -1514,13 +1514,9 @@ def main(page: ft.Page):
     async def on_video_complete(e):
         nonlocal esta_reproduciendo, ignorar_estados_hasta
         if lbl_tiempo.value == "EN DIRECTO" and radio_actual_url and not pausado_por_usuario:
-            if video_player:
-                try:
-                    await video_player.play()
-                    esta_reproduciendo = True
-                except Exception:
-                    pass
+            await reproducir_radio(radio_actual_nombre, radio_actual_url)
             return
+
 
         ahora = time.monotonic()
         if cambiando_pista or en_transicion_global or ahora < ignorar_estados_hasta:
@@ -2544,11 +2540,14 @@ def main(page: ft.Page):
         return url_raw
 
     def _crear_stream_con_buffer_metro(url_origen, token_actual):
-        """Buffer circular continuo con soporte para reconexión de ExoPlayer en segundo plano."""
+        """Buffer circular ampliado (~10 MB) con relleno anti-corte para reconexión automática."""
         import collections
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        historial_chunks = collections.deque(maxlen=400)
+        # Frame MP3 silencioso válido (44.1kHz, 128kbps, 417 bytes) para mantener vivo ExoPlayer sin conexión
+        _FRAME_MP3_SILENCIO = b"\xff\xfb\x90\x00" + (b"\x00" * 413)
+
+        historial_chunks = collections.deque(maxlen=2500)
         condicion = threading.Condition()
         content_type_holder = ["audio/mpeg"]
         primer_bloque_listo = threading.Event()
@@ -2567,7 +2566,7 @@ def main(page: ft.Page):
                             "Connection": "keep-alive",
                         },
                     )
-                    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
                         ct = resp.headers.get("Content-Type") or "audio/mpeg"
                         if any(k in ct.lower() for k in ("mpegurl", "scpls", "text/plain")):
                             texto_pl = resp.read(4096).decode("utf-8", errors="ignore")
@@ -2589,7 +2588,8 @@ def main(page: ft.Page):
                 except Exception:
                     if radio_proxy_token != token_actual:
                         break
-                    time.sleep(1.0)
+                    # Reintento rápido cada 0.8s en cuanto vuelva la cobertura
+                    time.sleep(0.8)
 
         threading.Thread(target=_descargador_resiliente, daemon=True).start()
 
@@ -2608,7 +2608,7 @@ def main(page: ft.Page):
                 self.end_headers()
 
             def do_GET(self):
-                if not primer_bloque_listo.wait(timeout=3.5) or radio_proxy_token != token_actual:
+                if not primer_bloque_listo.wait(timeout=5.0) or radio_proxy_token != token_actual:
                     self.send_response(504)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -2622,22 +2622,35 @@ def main(page: ft.Page):
                 self.end_headers()
 
                 with condicion:
-                    ultimo_seq_leido = historial_chunks[max(0, len(historial_chunks) - 64)][0] - 1 if historial_chunks else 0
+                    # Aprovechar todo el colchón acumulado desde el bloque más antiguo en memoria
+                    ultimo_seq_leido = (historial_chunks[0][0] - 1) if historial_chunks else 0
 
                 try:
                     while radio_proxy_token == token_actual:
                         lote = []
                         with condicion:
-                            while radio_proxy_token == token_actual:
+                            if historial_chunks and ultimo_seq_leido < (historial_chunks[0][0] - 1):
+                                ultimo_seq_leido = historial_chunks[0][0] - 1
+
+                            lote = [data for s, data in historial_chunks if s > ultimo_seq_leido]
+                            if lote:
+                                ultimo_seq_leido = historial_chunks[-1][0]
+                            else:
+                                condicion.wait(timeout=1.5)
                                 lote = [data for s, data in historial_chunks if s > ultimo_seq_leido]
                                 if lote:
                                     ultimo_seq_leido = historial_chunks[-1][0]
-                                    break
-                                condicion.wait(timeout=0.5)
+
                         if radio_proxy_token != token_actual:
                             break
-                        for chunk in lote:
-                            self.wfile.write(chunk)
+
+                        if lote:
+                            for chunk in lote:
+                                self.wfile.write(chunk)
+                        else:
+                            # Si se cortó la red, inyectar silencio para evitar que ExoPlayer congele el decoder
+                            if "mpeg" in content_type_holder[0].lower() or "mp3" in content_type_holder[0].lower():
+                                self.wfile.write(_FRAME_MP3_SILENCIO * 4)
                         self.wfile.flush()
                 except Exception:
                     pass
@@ -2648,7 +2661,7 @@ def main(page: ft.Page):
         threading.Thread(target=servidor.serve_forever, daemon=True).start()
 
         inicio = time.monotonic()
-        while (time.monotonic() - inicio) < 3.5:
+        while (time.monotonic() - inicio) < 4.5:
             if radio_proxy_token != token_actual:
                 threading.Thread(target=servidor.shutdown, daemon=True).start()
                 return None, None
@@ -2660,6 +2673,7 @@ def main(page: ft.Page):
             return None, None
 
         return servidor, f"http://127.0.0.1:{puerto}/stream.mp3"
+
 
     async def reproducir_radio(nombre, stream_url):
         nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
@@ -4147,35 +4161,89 @@ def main(page: ft.Page):
     def _obtener_canciones_sueltas_spotify(artistas_lista):
         ctx = ssl._create_unverified_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        proto = "https" + "://"
         it_host = "itunes.apple" + ".com"
-        cola = []
+        dz_host = "api.deezer" + ".com"
+        cola_propios = []
+        cola_descubrimiento = []
         vistos = set()
 
-        limite_por_artista = max(6, 24 // max(1, len(artistas_lista)))
-        for art in artistas_lista:
+        def _es_pista_limpia(track_name):
+            low = track_name.lower()
+            return not any(p in low for p in ("karaoke", "instrumental", "tribute", "ringtone", "sped up", "slowed"))
+
+        def _buscar_en_catalogo(nombre_art, destino_lista, limite=6):
             try:
-                q = urllib.parse.quote(art)
-                url_cat = f"https://{it_host}/search?term={q}&media=music&entity=song&limit={limite_por_artista}"
+                q = urllib.parse.quote(nombre_art)
+                url_cat = proto + it_host + "/search" + f"?term={q}&media=music&entity=song&limit={limite}"
                 req = urllib.request.Request(url_cat, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
                     datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 for item in (datos.get("results") or []):
                     track = (item.get("trackName") or "").strip()
                     artist = (item.get("artistName") or "").strip()
                     cover = (item.get("artworkUrl100") or "").replace("100x100bb", "400x400bb")
-                    if cover and art.lower() not in caratulas_artistas_cache:
-                        caratulas_artistas_cache[art.lower()] = cover
-                    if track and artist:
-                        clave = f"{artist.lower()} - {track.lower()}"
+                    if cover and nombre_art.lower() not in caratulas_artistas_cache:
+                        caratulas_artistas_cache[nombre_art.lower()] = cover
+                    if track and artist and _es_pista_limpia(track):
+                        clave_base = re.sub(r"\(.*?\)", "", track).strip().lower()
+                        clave = f"{artist.lower()} - {clave_base}"
                         if clave not in vistos:
                             vistos.add(clave)
                             titulo_limpio = f"{artist} - {track}"
-                            cola.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+                            destino_lista.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+            except Exception:
+                pass
+
+        # 1. Canciones de los artistas base
+        limite_base = max(6, 20 // max(1, len(artistas_lista)))
+        for art in artistas_lista:
+            _buscar_en_catalogo(art, cola_propios, limite=limite_base)
+
+        # 2. Descubrimiento automático de artistas similares vía Deezer
+        artistas_similares = []
+        for art in artistas_lista[:3]:
+            try:
+                url_dz = proto + dz_host + "/search/artist" + f"?q={urllib.parse.quote(art)}&limit=1"
+                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=5, context=ctx) as r_dz:
+                    res_dz = json.loads(r_dz.read().decode("utf-8", errors="ignore")).get("data") or []
+                if res_dz and res_dz[0].get("id"):
+                    art_id = res_dz[0]["id"]
+                    url_rel = proto + dz_host + f"/artist/{art_id}/related" + "?limit=4"
+                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=5, context=ctx) as r_rel:
+                        for rel in (json.loads(r_rel.read().decode("utf-8", errors="ignore")).get("data") or []):
+                            nom_rel = (rel.get("name") or "").strip()
+                            if nom_rel and nom_rel.lower() not in [a.lower() for a in artistas_lista]:
+                                artistas_similares.append(nom_rel)
             except Exception:
                 continue
 
-        random.shuffle(cola)
-        return cola[:25]
+        for sim in list(dict.fromkeys(artistas_similares))[:5]:
+            _buscar_en_catalogo(sim, cola_descubrimiento, limite=3)
+
+        random.shuffle(cola_propios)
+        random.shuffle(cola_descubrimiento)
+
+        # Intercalar 2 canciones conocidas + 1 descubrimiento nuevo para estilo Spotify Daily Mix
+        mezcla_final = []
+        i_p, i_d = 0, 0
+        while len(mezcla_final) < 30 and (i_p < len(cola_propios) or i_d < len(cola_descubrimiento)):
+            for _ in range(2):
+                if i_p < len(cola_propios):
+                    mezcla_final.append(cola_propios[i_p])
+                    i_p += 1
+            if i_d < len(cola_descubrimiento):
+                mezcla_final.append(cola_descubrimiento[i_d])
+                i_d += 1
+
+        # Respaldo directo si ningún catálogo devolvió resultados
+        if not mezcla_final:
+            for art in artistas_lista:
+                mezcla_final.append((f"ytsearch1:{art}", f"{art} - Éxitos"))
+
+        return mezcla_final[:30]
+
+
 
     async def _cargar_portadas_artistas_bg(artistas_lista):
         pendientes = [a for a in artistas_lista if a.lower() not in caratulas_artistas_cache]
@@ -4212,17 +4280,24 @@ def main(page: ft.Page):
         try:
             cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
         except Exception as ex:
-            status_busqueda.value = f"Error al crear mix: {str(ex)[:55]}"
+            lbl_cancion_actual.value = f"Error en mix: {str(ex)[:45]}"
             page.update()
             return
 
+        # Respaldo directo con ytsearch si el catálogo no devolvió canciones
+        if not cola_mix and artistas_lista:
+            cola_mix = [(f"ytsearch1:{art} mejores canciones", f"Mix {art}") for art in artistas_lista]
+
         if not cola_mix:
+            lbl_cancion_actual.value = "No se encontraron canciones para este mix."
+            page.update()
             return
 
         videos_yt_actuales = cola_mix
         indice_video_yt = 0
         v_url, tit = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
 
     def _obtener_top_spotify_es():
         ctx = ssl._create_unverified_context()
@@ -4277,36 +4352,29 @@ def main(page: ft.Page):
         return cola[:35]
 
 
-
-
-
         
     async def reproducir_top_spotify(e=None):
         nonlocal videos_yt_actuales, indice_video_yt
-        lbl_estado_sugerencias.value = "Cargando Top Éxitos de Spotify..."
+        lbl_cancion_actual.value = "Cargando Top 50: España..."
         page.update()
-
-        
 
         try:
             cola_top = await asyncio.to_thread(_obtener_top_spotify_es)
         except Exception as ex:
-            lbl_estado_sugerencias.value = f"Error al cargar Top Spotify: {str(ex)[:50]}"
+            lbl_cancion_actual.value = f"Error al cargar Top Spotify: {str(ex)[:45]}"
             page.update()
             return
 
         if not cola_top:
-            lbl_estado_sugerencias.value = "No se pudo obtener el Top de Spotify."
+            lbl_cancion_actual.value = "No se pudo obtener el Top de Spotify."
             page.update()
             return
 
         videos_yt_actuales = cola_top
         indice_video_yt = 0
-        lbl_estado_sugerencias.value = f"Reproduciendo: Top 50 Spotify ({len(cola_top)} éxitos)"
-        page.update()
-
         v_url, tit = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
 
 
     def descargar_cola_canciones(cola_canciones, nombre_lista="Lista sugerida"):
