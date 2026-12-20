@@ -1017,7 +1017,8 @@ def main(page: ft.Page):
     def _buscar_caratula_itunes(termino):
         try:
             q = urllib.parse.quote(termino)
-            dominio = "://apple.com"
+            # dominio = "://apple.com"
+            dominio = "itunes.apple" + ".com"
             ruta = "/search?term=" + q + "&media=music&limit=1"
             url_api = "https" + "://" + dominio + ruta
             data = _descargar_bytes_url(url_api)
@@ -1707,12 +1708,18 @@ def main(page: ft.Page):
         if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
             return
         total = len(videos_yt_actuales)
+        es_sesion_larga = (
+            0 <= indice_video_yt < total
+            and " min)" in videos_yt_actuales[indice_video_yt][1]
+        )
+        max_salto = 2 if es_sesion_larga else 9
         indices_siguientes = []
-        for salto in range(1, 9):  # Precarga las siguientes 8 canciones para el metro
+        for salto in range(1, max_salto):
             if total > salto:
                 idx = (indice_video_yt + salto) % total
                 if idx not in indices_siguientes:
                     indices_siguientes.append(idx)
+
 
         async def _precargar_con_limite(url_pista):
             async with semaforo_precarga:
@@ -1898,9 +1905,10 @@ def main(page: ft.Page):
 
         def tarea_busqueda():
             nonlocal videos_yt_actuales, indice_video_yt
-            yt_watch_base = "https://www.youtube.com/watch?v="
-            yt_playlist_base = "https://youtube.com"
-            yt_img_base = "https://i.ytimg.com/vi/"
+            yt_watch_base = "https" + "://www." + "youtube" + ".com/watch?v="
+            yt_playlist_base = "https" + "://www." + "youtube" + ".com/playlist?list="
+            yt_img_base = "https" + "://i.ytimg" + ".com/vi/"
+
 
             ydl_search_opts = {
                 "extract_flat": "in_playlist",
@@ -1916,7 +1924,7 @@ def main(page: ft.Page):
 
             try:
                 query_encoded = urllib.parse.quote(query)
-                url_listas = f"https://youtube.com{query_encoded}&sp=EgIQAw%3D%3D"
+                url_listas = "https" + "://www." + "youtube" + f".com/results?search_query={query_encoded}&sp=EgIQAw%3D%3D"
                 with yt_dlp.YoutubeDL({**ydl_search_opts, "playlistend": 8}) as ydl_pl:
                     res_pl = ydl_pl.extract_info(url_listas, download=False)
                     entries_listas = [e for e in ((res_pl or {}).get("entries") or []) if e]
@@ -4807,6 +4815,144 @@ def main(page: ft.Page):
 
  
 
+    def _obtener_sesiones_nuevas_favoritos(artistas_lista):
+        anio_actual = time.strftime("%Y")
+        yt_watch = "https" + "://www." + "youtube" + ".com/watch?v="
+        cola_sets = []
+        vistos = set()
+
+        # Si el historial aún tiene pocos artistas, usar referentes de sesiones largas como respaldo
+        candidatos = artistas_lista[:6] if artistas_lista else ["Winson", "Amelie Lens", "Charlotte de Witte", "Keinemusik"]
+
+        ydl_opts = {
+            "extract_flat": "in_playlist",
+            "quiet": True,
+            "no_warnings": True,
+            "ignoreerrors": True,
+            "nocheckcertificate": True,
+            "socket_timeout": 10,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            for art in candidatos:
+                try:
+                    consulta = f"ytsearch8:{art} dj set {anio_actual}"
+                    res = ydl.extract_info(consulta, download=False)
+                    for entry in ((res or {}).get("entries") or []):
+                        if not entry:
+                            continue
+                        dur = entry.get("duration") or 0
+                        tit = (entry.get("title") or "").strip()
+                        vid_id = entry.get("id") or ""
+                        tit_low = tit.lower()
+
+                        # Filtrar estrictamente: >= 25 min (1500s)
+                        if dur >= 1500 and vid_id and vid_id not in vistos:
+                            if art.lower() in tit_low or any(k in tit_low for k in ("set", "boiler room", "hör", "live", "mix", "festival", "club")):
+                                vistos.add(vid_id)
+                                dur_min = int(dur // 60)
+                                cola_sets.append((f"{yt_watch}{vid_id}", f"{tit} ({dur_min} min)"))
+                except Exception:
+                    continue
+
+        random.shuffle(cola_sets)
+        return cola_sets[:20]
+
+    def _obtener_radar_novedades(artistas_lista):
+        """Busca lanzamientos recientes (singles/EPs del año actual) de tus artistas favoritos."""
+        anio_actual = time.strftime("%Y")
+        yt_watch = "https" + "://www." + "youtube" + ".com/watch?v="
+        cola_radar = []
+        vistos = set()
+        candidatos = artistas_lista[:6] if artistas_lista else ["Bad Bunny", "Feid", "Fred again..", "Quevedo"]
+
+        ydl_opts = {
+            "extract_flat": "in_playlist",
+            "quiet": True,
+            "no_warnings": True,
+            "ignoreerrors": True,
+            "nocheckcertificate": True,
+            "socket_timeout": 8,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            for art in candidatos:
+                try:
+                    consulta = f"ytsearch5:{art} {anio_actual} official audio"
+                    res = ydl.extract_info(consulta, download=False)
+                    for entry in ((res or {}).get("entries") or []):
+                        if not entry:
+                            continue
+                        dur = entry.get("duration") or 0
+                        tit = (entry.get("title") or "").strip()
+                        vid_id = entry.get("id") or ""
+                        tit_low = tit.lower()
+                        # Solo canciones individuales (entre 1.5 min y 12 min), descartando sesiones largas o shorts
+                        if 90 <= dur <= 720 and vid_id and vid_id not in vistos:
+                            if art.lower() in tit_low and not any(x in tit_low for x in ("full album", "concert", "entrevista", "interview")):
+                                vistos.add(vid_id)
+                                cola_radar.append((f"{yt_watch}{vid_id}", tit))
+                except Exception:
+                    continue
+
+        random.shuffle(cola_radar)
+        return cola_radar[:25]
+
+    async def reproducir_radar_novedades(e=None):
+        nonlocal videos_yt_actuales, indice_video_yt
+        artistas_top = _extraer_artistas_favoritos()
+        lbl_cancion_actual.value = f"Buscando novedades ({time.strftime('%Y')})..."
+        page.update()
+
+        cola_radar = await asyncio.to_thread(_obtener_radar_novedades, artistas_top)
+        if not cola_radar:
+            lbl_cancion_actual.value = "No se encontraron lanzamientos recientes."
+            page.update()
+            return
+
+        videos_yt_actuales = cola_radar
+        indice_video_yt = 0
+        await reproducir_video_youtube(cola_radar[0][0], cola_radar[0][1], idx_lista=0)
+
+    async def descargar_radar_novedades(e=None):
+        artistas_top = _extraer_artistas_favoritos()
+        status_text.value = "Buscando lanzamientos recientes para descargar..."
+        page.update()
+        cola_radar = await asyncio.to_thread(_obtener_radar_novedades, artistas_top)
+        if cola_radar:
+            descargar_cola_canciones(cola_radar, f"Radar Novedades {time.strftime('%Y')}")
+        else:
+            status_text.value = "No se encontraron lanzamientos recientes."
+            page.update()
+
+    async def reproducir_sesiones_nuevas_favoritos(e=None):
+        nonlocal videos_yt_actuales, indice_video_yt
+        artistas_top = _extraer_artistas_favoritos()
+        lbl_cancion_actual.value = f"Buscando sesiones nuevas ({time.strftime('%Y')})..."
+        page.update()
+
+        cola_sets = await asyncio.to_thread(_obtener_sesiones_nuevas_favoritos, artistas_top)
+        if not cola_sets:
+            lbl_cancion_actual.value = "No se encontraron sesiones largas nuevas de tus artistas."
+            page.update()
+            return
+
+        videos_yt_actuales = cola_sets
+        indice_video_yt = 0
+        v_url, tit = videos_yt_actuales[0]
+        await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
+    async def descargar_sesiones_nuevas_favoritos(e=None):
+        artistas_top = _extraer_artistas_favoritos()
+        status_text.value = "Buscando sesiones nuevas para descargar..."
+        page.update()
+        cola_sets = await asyncio.to_thread(_obtener_sesiones_nuevas_favoritos, artistas_top)
+        if cola_sets:
+            descargar_cola_canciones(cola_sets, f"Sesiones {time.strftime('%Y')}")
+        else:
+            status_text.value = "No se encontraron sesiones largas nuevas."
+            page.update()
+
 
 
 
@@ -4950,7 +5096,51 @@ def main(page: ft.Page):
                 )
             )
 
+        hora_actual = time.localtime().tm_hour
+        if 6 <= hora_actual < 14:
+            mood_titulo = "Energía de mañana"
+            mood_sub = "Ritmos activos para arrancar el día"
+            mood_artistas = ["Fred again..", "Kaytranada", "Disclosure", "Calvin Harris"]
+            mood_color = ft.Colors.AMBER_600
+        elif 14 <= hora_actual < 21:
+            mood_titulo = "Tarde Chill & Groove"
+            mood_sub = "Melodic, Afro House y ambiente relajado"
+            mood_artistas = ["Keinemusik", "Black Coffee", "RÜFÜS DU SOL", "Bonobo"]
+            mood_color = ft.Colors.TEAL_500
+        else:
+            mood_titulo = "Sesión Nocturna / Club"
+            mood_sub = "Hard Techno, Peak Time y bajos oscuros"
+            mood_artistas = ["Winson", "Charlotte de Witte", "Amelie Lens", "I Hate Models"]
+            mood_color = ft.Colors.DEEP_PURPLE_500
+
         tarjetas_descubrimiento = [
+            _crear_tarjeta_cuadrada_spotify(
+                f"Sesiones nuevas {time.strftime('%Y')}",
+                "Sets largos recién subidos de tus DJs favoritos",
+                ft.Colors.RED_600,
+                ft.Icons.ALBUM_ROUNDED,
+                lambda _: page.run_task(reproducir_sesiones_nuevas_favoritos),
+                lambda _: page.run_task(descargar_sesiones_nuevas_favoritos),
+                etiqueta_badge=f"SETS {time.strftime('%Y')}",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Radar de Novedades",
+                f"Lanzamientos de {time.strftime('%Y')} de tus artistas",
+                ft.Colors.CYAN_600,
+                ft.Icons.NEW_RELEASES_ROUNDED,
+                lambda _: page.run_task(reproducir_radar_novedades),
+                lambda _: page.run_task(descargar_radar_novedades),
+                etiqueta_badge="RADAR",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                mood_titulo,
+                mood_sub,
+                mood_color,
+                ft.Icons.NIGHTLIGHT_ROUND if hora_actual >= 21 else ft.Icons.WB_SUNNY_ROUNDED,
+                lambda _, arts=mood_artistas, tit=mood_titulo: page.run_task(reproducir_mix_sugerido, arts, tit),
+                lambda _, arts=mood_artistas, tit=mood_titulo: page.run_task(descargar_mix_sugerido, arts, tit),
+                etiqueta_badge="TU MOMENTO",
+            ),
             _crear_tarjeta_cuadrada_spotify(
                 "Qué escucha tu famoso",
                 "Elige un artista o famoso y descubre su música",
@@ -5003,6 +5193,25 @@ def main(page: ft.Page):
                 ),
             )
 
+        # Redescubrir canciones antiguas del final del historial
+        pistas_olvidadas = [
+            (h["recurso"], h["titulo"]) if h.get("tipo") == "stream" else (f"ytsearch1:{h['titulo']}", h["titulo"])
+            for h in historial_reproduccion[20:45]
+            if h.get("tipo") in ("stream", "local") and h.get("titulo")
+        ]
+        if pistas_olvidadas:
+            tarjetas_descubrimiento.append(
+                _crear_tarjeta_cuadrada_spotify(
+                    "Redescubrir",
+                    "Temas de tu historial que llevas tiempo sin poner",
+                    ft.Colors.PINK_500,
+                    ft.Icons.HISTORY_TOGGLE_OFF_ROUNDED,
+                    lambda _, cola=list(pistas_olvidadas): _play_repetidos(_, cola),
+                    lambda _, cola=list(pistas_olvidadas): descargar_cola_canciones(cola, "Redescubrir"),
+                    etiqueta_badge="OLVIDADOS",
+                )
+            )
+
         lista_sugerencias_ui.controls.append(
             ft.Column(
                 spacing=10,
@@ -5042,7 +5251,20 @@ def main(page: ft.Page):
                                         ft.Text(rec_tit, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
                                     ],
                                 ),
-                                ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.WHITE, size=22),
+                                ft.Row(
+                                    spacing=2,
+                                    tight=True,
+                                    controls=[
+                                        ft.IconButton(
+                                            icon=ft.Icons.DOWNLOAD_ROUNDED,
+                                            icon_size=19,
+                                            icon_color=ft.Colors.GREY_400,
+                                            tooltip="Descargar en Mi Música",
+                                            on_click=lambda _, u=rec_url: iniciar_descarga_desde_busqueda(u, 1),
+                                        ),
+                                        ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.WHITE, size=22),
+                                    ],
+                                ),
                             ],
                         ),
                     )
@@ -5050,6 +5272,8 @@ def main(page: ft.Page):
             lista_sugerencias_ui.controls.append(ft.Column(spacing=6, controls=filas_recientes))
 
         page.update()
+
+
 
     async def _reproducir_item_reciente(u, t, iv, cola):
         nonlocal videos_yt_actuales, indice_video_yt
