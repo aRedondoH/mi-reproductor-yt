@@ -72,6 +72,25 @@ def main(page: ft.Page):
                 await prefs.set("ultima_posicion_ms", int(pos_ms))
 
 
+    async def manejar_cierre_notificacion():
+        limpiar_temporales_stream()
+        try:
+            await notificaciones.cancel(1001)
+        except Exception:
+            pass
+        try:
+            if video_player:
+                await video_player.pause()
+            elif audio_player:
+                await audio_player.pause()
+        except Exception:
+            pass
+        try:
+            await page.window.close()
+        except Exception:
+            pass
+        os._exit(0)
+
     async def manejar_accion_notificacion(e: ftn.NotificationActionEvent):
         nonlocal ultimo_clic_notif
         ahora = time.monotonic()
@@ -85,12 +104,12 @@ def main(page: ft.Page):
             page.run_task(toggle_play_pause, None)
         elif e.action_id == "next":
             page.run_task(siguiente_cancion, None)
-
-
-
-
+        elif e.action_id == "close":
+            page.run_task(manejar_cierre_notificacion)
 
     notificaciones = ftn.Notifications(on_action=manejar_accion_notificacion)
+
+
     page.services.append(notificaciones) if hasattr(page, "services") else page.overlay.append(notificaciones)
 
 
@@ -122,7 +141,7 @@ def main(page: ft.Page):
                     actions=[
                         ftn.NotificationAction(
                             id="prev",
-                            title="   ◀◀   ",
+                            title=" ◀◀ ",
                             cancel_notification=False,
                             foreground=False,
                             require_authentication=False,
@@ -136,15 +155,23 @@ def main(page: ft.Page):
                         ),
                         ftn.NotificationAction(
                             id="next",
-                            title="   ▶▶   ",
+                            title=" ▶▶ ",
                             cancel_notification=False,
                             foreground=False,
                             require_authentication=False,
                         ),
+                        ftn.NotificationAction(
+                            id="close",
+                            title=" ✕ ",
+                            cancel_notification=True,
+                            foreground=False,
+                            require_authentication=False,
+                        ),
                     ],
+
                     options=ftn.NotificationOptions(
                         android=ftn.AndroidOptions(
-                            ongoing=reproduciendo,
+                            ongoing=False,
                             silent=True,
                             only_alert_once=True,
                             large_icon=large_icon,
@@ -242,10 +269,26 @@ def main(page: ft.Page):
     arrastrando_slider = False
 
 
-    lbl_cancion_actual = ft.Text("Ninguna canción", weight=ft.FontWeight.BOLD, size=14, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
-    lbl_tiempo = ft.Text("00:00 / 00:00", size=12)
-    slider_progreso = ft.Slider(min=0, max=100, value=0, expand=True)
-    btn_play_pause = ft.IconButton(icon=ft.Icons.PLAY_ARROW, icon_size=32)
+    lbl_cancion_actual = ft.Text("Ninguna canción", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.WHITE, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+    lbl_tiempo = ft.Text("00:00 / 00:00", size=11, color=ft.Colors.GREY_400)
+    barra_carga_stream = ft.ProgressBar(height=2, color=ft.Colors.GREEN_400, bgcolor=ft.Colors.TRANSPARENT, visible=False)
+    slider_progreso = ft.Slider(
+        min=0,
+        max=100,
+        value=0,
+        active_color=ft.Colors.GREEN_400,
+        inactive_color=ft.Colors.GREY_800,
+        thumb_color=ft.Colors.WHITE,
+        expand=True,
+    )
+    btn_play_pause = ft.IconButton(
+        icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
+        icon_size=44,
+        icon_color=ft.Colors.WHITE,
+    )
+
+    
+    
     lista_canciones_ui = ft.ListView(expand=True, spacing=4)
 
     def formatear_tiempo(ms):
@@ -308,7 +351,7 @@ def main(page: ft.Page):
             await siguiente_cancion(None, auto=True)
         elif e.state == fta.AudioState.PLAYING:
             esta_reproduciendo = True
-            btn_play_pause.icon = ft.Icons.PAUSE
+            btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
             btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
             if not app_en_segundo_plano:
                 page.update()
@@ -319,7 +362,7 @@ def main(page: ft.Page):
             if video_player and esta_reproduciendo:
                 await video_player.pause()
             esta_reproduciendo = False
-            btn_play_pause.icon = ft.Icons.PLAY_ARROW
+            btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             page.run_task(guardar_estado_reproduccion, slider_progreso.value)
             if not app_en_segundo_plano:
@@ -493,7 +536,7 @@ def main(page: ft.Page):
                     if pitch_porcentaje != 0.0:
                         _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
-                    btn_play_pause.icon = ft.Icons.PAUSE
+                    btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                 else:
                     audio_player.src = ruta_completa
@@ -503,7 +546,7 @@ def main(page: ft.Page):
                     if pitch_porcentaje != 0.0:
                         _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
-                    btn_play_pause.icon = ft.Icons.PAUSE
+                    btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
 
                 if not app_en_segundo_plano:
@@ -534,7 +577,7 @@ def main(page: ft.Page):
                 pausado_por_usuario = False
                 await video_player.play()
                 esta_reproduciendo = True
-            btn_play_pause.icon = ft.Icons.PAUSE if esta_reproduciendo else ft.Icons.PLAY_ARROW
+            btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED if esta_reproduciendo else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED if esta_reproduciendo else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
             if not app_en_segundo_plano:
                 page.update()
@@ -1457,20 +1500,20 @@ def main(page: ft.Page):
             transicion_programada = False
 
 
-
     async def on_video_position_change(e):
         nonlocal ultimo_guardado_pos, indice_actual, indice_video_yt, url_stream_actual
-        if lbl_tiempo.value == "EN DIRECTO":
+        if lbl_tiempo.value == "EN DIRECTO" or cambiando_pista:
             return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
-        pos_ms = max(0, pos_ms)  # <--- CAMBIO: Evita que pos_ms sea negativo (-187)
-        # Detectar si ExoPlayer saltó automáticamente a la siguiente pista con el móvil bloqueado
+        pos_ms = max(0, pos_ms)
+
         if (
             esta_reproduciendo
             and not cambiando_pista
             and not arrastrando_slider
-            and slider_progreso.value > 15000
-            and pos_ms < 2500
+            and slider_progreso.max > 15000
+            and slider_progreso.value > (slider_progreso.max - 4000)
+            and pos_ms < 2000
         ):
             if modo_video_yt and videos_yt_actuales and (indice_video_yt + 1) < len(videos_yt_actuales):
                 indice_video_yt += 1
@@ -1478,18 +1521,22 @@ def main(page: ft.Page):
                 url_stream_actual = v_sig
                 lbl_cancion_actual.value = tit_sig
                 lbl_video_mini.value = tit_sig
+                slider_progreso.value = 0
+                slider_progreso.max = 100
                 registrar_en_historial(tit_sig, "stream", v_sig)
                 page.run_task(actualizar_notificacion_bloqueo, titulo_custom=tit_sig)
-                page.run_task(precargar_siguiente_yt)
+                page.run_task(precargar_siguiente_yt, token_cola_stream)
             elif not modo_video_yt and canciones_locales and (indice_actual + 1) < len(canciones_locales):
                 indice_actual += 1
                 nom_sig = canciones_locales[indice_actual]
                 tit_local = os.path.splitext(nom_sig)[0]
                 lbl_cancion_actual.value = tit_local
+                slider_progreso.value = 0
+                slider_progreso.max = 100
                 registrar_en_historial(tit_local, "local", os.path.join(ruta_actual, nom_sig))
                 page.run_task(actualizar_notificacion_bloqueo)
 
-        if not arrastrando_slider and slider_progreso.max > 0:
+        if not arrastrando_slider and slider_progreso.max > 100:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
             _comprobar_transicion_global(pos_ms)
@@ -1513,17 +1560,18 @@ def main(page: ft.Page):
                 except Exception:
                     pass
 
-
-
-
-
     async def on_video_duration_change(e):
+        if cambiando_pista:
+            return
         dur_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
-        if dur_ms > 0:
+        if dur_ms > 1000:
             slider_progreso.max = dur_ms
+            if slider_progreso.value > dur_ms:
+                slider_progreso.value = 0
             lbl_tiempo.value = f"{formatear_tiempo(slider_progreso.value)} / {formatear_tiempo(dur_ms)}"
             if not app_en_segundo_plano:
                 page.update()
+
 
     async def on_video_complete(e):
         nonlocal esta_reproduciendo, ignorar_estados_hasta
@@ -1612,7 +1660,7 @@ def main(page: ft.Page):
             except Exception:
                 pass
             esta_reproduciendo = False
-            btn_play_pause.icon = ft.Icons.PLAY_ARROW
+            btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
         configurar_modo_visual_video(False)
         page.update()
 
@@ -1657,9 +1705,10 @@ def main(page: ft.Page):
                 descargado = d.get("downloaded_bytes") or 0
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 ruta_tmp = d.get("tmpfilename") or d.get("filename") or ""
-                # Arrancar al llegar al 10% (mínimo 180 KB para asegurar cabecera de audio válida)
-                umbral = max(184320, int(total * 0.10)) if total > 0 else 220000
+                # Arrancar al llegar al 5% (mínimo 90 KB para asegurar cabecera de audio válida)
+                umbral = max(92160, int(total * 0.05)) if total > 0 else 110000
                 if descargado >= umbral and ruta_tmp and os.path.isfile(ruta_tmp):
+
                     info_d = d.get("info_dict") or {}
                     tit = info_d.get("title") or ""
                     src = (
@@ -1754,9 +1803,12 @@ def main(page: ft.Page):
 
     playlist_stream_cargada = False
     base_idx_stream_nativa = 0
+    token_cola_stream = 0
 
-    async def _sincronizar_playlist_stream_nativa():
+    async def _sincronizar_playlist_stream_nativa(token_esperado=None):
         """Añade a video_player.playlist las canciones siguientes ya descargadas en caché."""
+        if token_esperado is not None and token_esperado != token_cola_stream:
+            return
         if not video_player or not modo_video_yt or not videos_yt_actuales:
             return
         try:
@@ -1774,8 +1826,9 @@ def main(page: ft.Page):
         except Exception:
             pass
 
-
-    async def precargar_siguiente_yt():
+    async def precargar_siguiente_yt(token_esperado=None):
+        if token_esperado is None:
+            token_esperado = token_cola_stream
         if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
             return
         total = len(videos_yt_actuales)
@@ -1791,11 +1844,15 @@ def main(page: ft.Page):
                 if idx not in indices_siguientes:
                     indices_siguientes.append(idx)
 
-
         async def _precargar_con_limite(url_pista):
+            if token_esperado != token_cola_stream:
+                return
             async with semaforo_precarga:
+                if token_esperado != token_cola_stream:
+                    return
                 await obtener_archivo_cache_yt(url_pista)
-                await _sincronizar_playlist_stream_nativa()
+                if token_esperado == token_cola_stream:
+                    await _sincronizar_playlist_stream_nativa(token_esperado)
 
         tareas = [
             _precargar_con_limite(videos_yt_actuales[idx][0])
@@ -1803,6 +1860,7 @@ def main(page: ft.Page):
         ]
         if tareas:
             await asyncio.gather(*tareas, return_exceptions=True)
+
 
             
     def limpiar_temporales_stream():
@@ -1820,8 +1878,13 @@ def main(page: ft.Page):
 
     async def reproducir_video_youtube(video_url, titulo, idx_lista=None, _intentos_fallidos=0):
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual
-        nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, cambiando_pista, ignorar_estados_hasta
+        nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, cambiando_pista, ignorar_estados_hasta, token_cola_stream
         await detener_radio_activa()
+
+        if idx_lista == 0:
+            token_cola_stream += 1
+        mi_token_cola = token_cola_stream
+
 
 
         indice_actual = -1
@@ -1833,6 +1896,9 @@ def main(page: ft.Page):
         lbl_video_mini.value = titulo
         slider_progreso.value = 0
         slider_progreso.max = 100
+        lbl_tiempo.value = "00:00 / 00:00"
+        barra_carga_stream.visible = True
+
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual(titulo_custom=titulo)
         if panel_cola_abierto:
@@ -1907,7 +1973,7 @@ def main(page: ft.Page):
                     if pitch_porcentaje != 0.0:
                         _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
-                    btn_play_pause.icon = ft.Icons.PAUSE
+                    btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                     if not app_en_segundo_plano:
                         page.update()
@@ -1921,17 +1987,18 @@ def main(page: ft.Page):
                 await asyncio.sleep(0.1)
                 await audio_player.play()
                 esta_reproduciendo = True
-                btn_play_pause.icon = ft.Icons.PAUSE
+                btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                 page.update()
 
             registrar_en_historial(titulo_final, "stream", video_url)
+            barra_carga_stream.visible = False
             await actualizar_notificacion_bloqueo(titulo_custom=titulo_final)
-            page.run_task(precargar_siguiente_yt)
+            page.run_task(precargar_siguiente_yt, mi_token_cola)
 
         except Exception as err:
+            barra_carga_stream.visible = False
             msg_err = str(err) or type(err).__name__
             await _saltar_si_falla(msg_err)
-
 
 
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
@@ -1942,17 +2009,15 @@ def main(page: ft.Page):
                 if fila_cabecera_video.visible:
                     configurar_modo_visual_video(False)
                     page.update()
-                await asyncio.sleep(0.25)
-                try:
-                    await video_player.play()
-                except Exception:
-                    pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
             try:
+                if radio_actual_url:
+                    actualizar_resaltado_radios()
                 page.update()
             except Exception:
                 pass
+
 
 
 
@@ -2104,7 +2169,7 @@ def main(page: ft.Page):
                             ft.Container(
                                 alignment=ft.Alignment.CENTER,
                                 bgcolor=ft.Colors.BLACK_26,
-                                content=ft.Icon(ft.Icons.PLAY_ARROW, color=ft.Colors.WHITE, size=20),
+                                content=ft.Icon(ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED, color=ft.Colors.WHITE, size=20),
                             ),
                         ]) if thumb_url else ft.Icon(ft.Icons.PLAY_CIRCLE_FILL, color=ft.Colors.RED_400),
                     )
@@ -2854,7 +2919,7 @@ def main(page: ft.Page):
         slider_progreso.value = 0
         slider_progreso.max = 100
         esta_reproduciendo = True
-        btn_play_pause.icon = ft.Icons.PAUSE
+        btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
         btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
         page.update()
 
@@ -2876,7 +2941,7 @@ def main(page: ft.Page):
             if mi_token_radio == radio_proxy_token:
                 lbl_estado_radio.value = f"⚠ Formato no soportado en '{nombre}'. Prueba otra."
                 esta_reproduciendo = False
-                btn_play_pause.icon = ft.Icons.PLAY_ARROW
+                btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
                 page.update()
             return
 
@@ -4404,22 +4469,30 @@ def main(page: ft.Page):
             generar_sugerencias_historial(cargar_covers=False)
 
     async def reproducir_mix_sugerido(artistas_lista, nombre_mix):
-        nonlocal videos_yt_actuales, indice_video_yt
+        nonlocal videos_yt_actuales, indice_video_yt, cambiando_pista
+        cambiando_pista = True
         lbl_cancion_actual.value = f"Preparando {nombre_mix}..."
+        lbl_tiempo.value = "00:00 / 00:00"
+        slider_progreso.max = 100
+        slider_progreso.value = 0
+        barra_carga_stream.visible = True
         page.update()
 
         try:
             cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
         except Exception as ex:
+            cambiando_pista = False
+            barra_carga_stream.visible = False
             lbl_cancion_actual.value = f"Error en mix: {str(ex)[:45]}"
             page.update()
             return
 
-        # Respaldo directo con ytsearch si el catálogo no devolvió canciones
         if not cola_mix and artistas_lista:
             cola_mix = [(f"ytsearch1:{art} mejores canciones", f"Mix {art}") for art in artistas_lista]
 
         if not cola_mix:
+            cambiando_pista = False
+            barra_carga_stream.visible = False
             lbl_cancion_actual.value = "No se encontraron canciones para este mix."
             page.update()
             return
@@ -4428,6 +4501,7 @@ def main(page: ft.Page):
         indice_video_yt = 0
         v_url, tit = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
 
 
     def _obtener_top_spotify_es():
@@ -4485,18 +4559,27 @@ def main(page: ft.Page):
 
         
     async def reproducir_top_spotify(e=None):
-        nonlocal videos_yt_actuales, indice_video_yt
+        nonlocal videos_yt_actuales, indice_video_yt, cambiando_pista
+        cambiando_pista = True
         lbl_cancion_actual.value = "Cargando Top 50: España..."
+        lbl_tiempo.value = "00:00 / 00:00"
+        slider_progreso.max = 100
+        slider_progreso.value = 0
+        barra_carga_stream.visible = True
         page.update()
 
         try:
             cola_top = await asyncio.to_thread(_obtener_top_spotify_es)
         except Exception as ex:
+            cambiando_pista = False
+            barra_carga_stream.visible = False
             lbl_cancion_actual.value = f"Error al cargar Top Spotify: {str(ex)[:45]}"
             page.update()
             return
 
         if not cola_top:
+            cambiando_pista = False
+            barra_carga_stream.visible = False
             lbl_cancion_actual.value = "No se pudo obtener el Top de Spotify."
             page.update()
             return
@@ -4505,6 +4588,7 @@ def main(page: ft.Page):
         indice_video_yt = 0
         v_url, tit = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
 
 
 
@@ -6399,10 +6483,14 @@ def main(page: ft.Page):
     )
 
     barra_reproductor = ft.Container(
-        padding=ft.Padding.only(left=14, right=14, top=8, bottom=10),
-        bgcolor=ft.Colors.GREY_900,
-        border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.GREY_800)),
+        padding=ft.Padding.only(left=14, right=14, top=6, bottom=10),
+        margin=ft.Margin.only(left=6, right=6, bottom=6),
+        bgcolor="#181818",
+        border_radius=14,
+        border=ft.Border.all(1, "#282828"),
+        shadow=ft.BoxShadow(blur_radius=16, color=ft.Colors.BLACK_87),
         content=ft.Column([
+            barra_carga_stream,
             panel_caratula,
             panel_lyrics,
             panel_cola,
@@ -6413,8 +6501,9 @@ def main(page: ft.Page):
                 fila_controles_centrales,
                 fila_controles_derechos,
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-        ], spacing=0),
+        ], spacing=2),
     )
+
 
     _sensor_bt_audio = None
 
@@ -6431,7 +6520,7 @@ def main(page: ft.Page):
                 await audio_player.pause()
         except Exception:
             pass
-        btn_play_pause.icon = ft.Icons.PLAY_ARROW
+        btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
         btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
         if not app_en_segundo_plano:
             page.update()
