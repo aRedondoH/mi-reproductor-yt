@@ -1583,13 +1583,34 @@ def main(page: ft.Page):
             await reproducir_radio(radio_actual_nombre, radio_actual_url)
             return
 
-
         ahora = time.monotonic()
         if cambiando_pista or en_transicion_global or ahora < ignorar_estados_hasta:
             return
+
+        # Si es streaming y se cortó muy pronto (faltan >10s de la duración real), reanudar con el archivo ya completo
+        if (
+            modo_video_yt
+            and url_stream_actual
+            and slider_progreso.max > 15000
+            and slider_progreso.value < (slider_progreso.max - 10000)
+        ):
+            pos_rescate = int(slider_progreso.value)
+            ignorar_estados_hasta = ahora + 2.0
+            stream_completo, _, _ = await obtener_archivo_cache_yt(url_stream_actual)
+            if stream_completo and video_player:
+                video_player.playlist = [ftv.VideoMedia(resource=stream_completo)]
+                video_player.update()
+                await asyncio.sleep(0.15)
+                await video_player.jump_to(0)
+                if pos_rescate > 1000:
+                    await video_player.seek(ft.Duration(milliseconds=pos_rescate))
+                await video_player.play()
+                return
+
         ignorar_estados_hasta = ahora + 1.0
         esta_reproduciendo = False
         await siguiente_cancion(None, auto=True)
+
 
 
     video_player = ftv.Video(
@@ -1710,7 +1731,7 @@ def main(page: ft.Page):
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 ruta_tmp = d.get("tmpfilename") or d.get("filename") or ""
                 # Arrancar al llegar al 5% (mínimo 90 KB para asegurar cabecera de audio válida)
-                umbral = max(92160, int(total * 0.05)) if total > 0 else 110000
+                umbral = max(92160, int(total * 0.08)) if total > 0 else 110000
                 if descargado >= umbral and ruta_tmp and os.path.isfile(ruta_tmp):
                     info_d = d.get("info_dict") or {}
                     tit = info_d.get("title") or ""
