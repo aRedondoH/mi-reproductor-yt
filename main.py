@@ -1502,7 +1502,7 @@ def main(page: ft.Page):
 
     async def on_video_position_change(e):
         nonlocal ultimo_guardado_pos, indice_actual, indice_video_yt, url_stream_actual
-        if lbl_tiempo.value == "EN DIRECTO" or cambiando_pista:
+        if lbl_tiempo.value == "EN DIRECTO":
             return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         pos_ms = max(0, pos_ms)
@@ -1511,9 +1511,10 @@ def main(page: ft.Page):
             esta_reproduciendo
             and not cambiando_pista
             and not arrastrando_slider
+            and not app_en_segundo_plano
             and slider_progreso.max > 15000
-            and slider_progreso.value > (slider_progreso.max - 4000)
-            and pos_ms < 2000
+            and slider_progreso.value > (slider_progreso.max - 3000)
+            and pos_ms < 1500
         ):
             if modo_video_yt and videos_yt_actuales and (indice_video_yt + 1) < len(videos_yt_actuales):
                 indice_video_yt += 1
@@ -1536,10 +1537,15 @@ def main(page: ft.Page):
                 registrar_en_historial(tit_local, "local", os.path.join(ruta_actual, nom_sig))
                 page.run_task(actualizar_notificacion_bloqueo)
 
-        if not arrastrando_slider and slider_progreso.max > 100:
-            slider_progreso.value = min(pos_ms, slider_progreso.max)
-            lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
-            _comprobar_transicion_global(pos_ms)
+        if not arrastrando_slider:
+            if pos_ms > slider_progreso.max and slider_progreso.max <= 100:
+                slider_progreso.max = pos_ms + 1000
+            if slider_progreso.max > 0:
+                slider_progreso.value = min(pos_ms, slider_progreso.max)
+            dur_mostrar = slider_progreso.max if slider_progreso.max > 100 else 0
+            lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(dur_mostrar)}"
+            if dur_mostrar > 0:
+                _comprobar_transicion_global(pos_ms)
 
             ahora = time.monotonic()
             if esta_reproduciendo and not modo_video_yt and (ahora - ultimo_guardado_pos) >= 3.0:
@@ -1561,8 +1567,6 @@ def main(page: ft.Page):
                     pass
 
     async def on_video_duration_change(e):
-        if cambiando_pista:
-            return
         dur_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         if dur_ms > 1000:
             slider_progreso.max = dur_ms
@@ -1675,10 +1679,10 @@ def main(page: ft.Page):
     def _descargar_a_cache_sync(url_objetivo):
         ahora = time.monotonic()
         if url_objetivo in cache_streams_yt:
-            src_cache, tit_cache, expira = cache_streams_yt[url_objetivo]
+            src_cache, tit_cache, dur_cache, expira = cache_streams_yt[url_objetivo]
             ruta_real = os.path.join(raiz_assets, src_cache.lstrip("/")) if src_cache.startswith("/.stream_cache") else src_cache
             if ahora < expira and os.path.isfile(ruta_real):
-                return src_cache, tit_cache
+                return src_cache, tit_cache, dur_cache
 
         carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
         os.makedirs(carpeta_cache, exist_ok=True)
@@ -1697,7 +1701,7 @@ def main(page: ft.Page):
             pass
 
         listo_25_event = threading.Event()
-        resultado_parcial = [None, ""]
+        resultado_parcial = [None, "", 0]
         fallo_descarga = [False]
 
         def _hook_progreso(d):
@@ -1708,9 +1712,9 @@ def main(page: ft.Page):
                 # Arrancar al llegar al 5% (mínimo 90 KB para asegurar cabecera de audio válida)
                 umbral = max(92160, int(total * 0.05)) if total > 0 else 110000
                 if descargado >= umbral and ruta_tmp and os.path.isfile(ruta_tmp):
-
                     info_d = d.get("info_dict") or {}
                     tit = info_d.get("title") or ""
+                    dur_ms = int((info_d.get("duration") or 0) * 1000)
                     src = (
                         ruta_tmp
                         if os.path.exists("/storage/emulated/0")
@@ -1718,11 +1722,13 @@ def main(page: ft.Page):
                     )
                     resultado_parcial[0] = src
                     resultado_parcial[1] = tit
+                    resultado_parcial[2] = dur_ms
                     listo_25_event.set()
             elif d.get("status") == "finished":
                 ruta_fin = d.get("filename") or ""
                 info_d = d.get("info_dict") or {}
                 tit = info_d.get("title") or ""
+                dur_ms = int((info_d.get("duration") or 0) * 1000)
                 if ruta_fin and os.path.isfile(ruta_fin):
                     src = (
                         ruta_fin
@@ -1731,9 +1737,9 @@ def main(page: ft.Page):
                     )
                     resultado_parcial[0] = src
                     resultado_parcial[1] = tit
-                    cache_streams_yt[url_objetivo] = (src, tit, time.monotonic() + 14400)
+                    resultado_parcial[2] = dur_ms
+                    cache_streams_yt[url_objetivo] = (src, tit, dur_ms, time.monotonic() + 14400)
                 listo_25_event.set()
-
 
         def _worker_ytdlp():
             opts = {
@@ -1771,10 +1777,12 @@ def main(page: ft.Page):
                                 else f"/.stream_cache/{os.path.basename(ruta_local)}"
                             )
                             tit_final = info.get("title", "")
-                            cache_streams_yt[url_objetivo] = (src_final, tit_final, time.monotonic() + 14400)
+                            dur_final = int((info.get("duration") or 0) * 1000)
+                            cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
                             if not resultado_parcial[0]:
                                 resultado_parcial[0] = src_final
                                 resultado_parcial[1] = tit_final
+                                resultado_parcial[2] = dur_final
             except Exception:
                 fallo_descarga[0] = True
             finally:
@@ -1782,7 +1790,8 @@ def main(page: ft.Page):
 
         threading.Thread(target=_worker_ytdlp, daemon=True).start()
         listo_25_event.wait(timeout=15.0)
-        return resultado_parcial[0], resultado_parcial[1]
+        return resultado_parcial[0], resultado_parcial[1], resultado_parcial[2]
+
 
 
 
@@ -1816,8 +1825,9 @@ def main(page: ft.Page):
             for idx in range(base_idx_stream_nativa, len(videos_yt_actuales)):
                 v_url, _ = videos_yt_actuales[idx]
                 if v_url in cache_streams_yt:
-                    src_cache, _, _ = cache_streams_yt[v_url]
+                    src_cache, _, _, _ = cache_streams_yt[v_url]
                     medias.append(ftv.VideoMedia(resource=src_cache))
+
                 else:
                     break
             if len(medias) > len(video_player.playlist or []):
@@ -1933,7 +1943,7 @@ def main(page: ft.Page):
                 page.update()
 
         try:
-            stream_url, titulo_real = await obtener_archivo_cache_yt(video_url)
+            stream_url, titulo_real, dur_yt_ms = await obtener_archivo_cache_yt(video_url)
             if not stream_url:
                 await _saltar_si_falla("No se pudo obtener el audio.")
                 return
@@ -1942,6 +1952,11 @@ def main(page: ft.Page):
             lbl_cancion_actual.value = titulo_final
             lbl_video_mini.value = titulo_final
             modo_video_yt = True
+            if dur_yt_ms > 1000:
+                slider_progreso.max = dur_yt_ms
+                slider_progreso.value = 0
+                lbl_tiempo.value = f"00:00 / {formatear_tiempo(dur_yt_ms)}"
+
 
             if video_player:
                 async with reproduccion_lock:
@@ -1952,22 +1967,17 @@ def main(page: ft.Page):
                     configurar_modo_visual_video(False)
                     modo_video_yt = True
 
-                    idx_relativo = indice_video_yt - base_idx_stream_nativa
-                    if playlist_stream_cargada and 0 <= idx_relativo < len(video_player.playlist or []):
-                        await video_player.jump_to(idx_relativo)
-                        await video_player.play()
-                    else:
-                        base_idx_stream_nativa = max(0, indice_video_yt)
-                        try:
-                            await video_player.pause()
-                        except Exception:
-                            pass
-                        video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
-                        playlist_stream_cargada = True
-                        video_player.update()
-                        await asyncio.sleep(0.1)
-                        await video_player.jump_to(0)
-                        await video_player.play()
+                    base_idx_stream_nativa = max(0, indice_video_yt)
+                    try:
+                        await video_player.pause()
+                    except Exception:
+                        pass
+                    video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
+                    playlist_stream_cargada = False
+                    video_player.update()
+                    await asyncio.sleep(0.1)
+                    await video_player.jump_to(0)
+                    await video_player.play()
 
 
                     if pitch_porcentaje != 0.0:
@@ -2002,13 +2012,20 @@ def main(page: ft.Page):
 
 
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
-        nonlocal app_en_segundo_plano
+        nonlocal app_en_segundo_plano, ignorar_estados_hasta
         if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE):
             app_en_segundo_plano = True
             if video_player and esta_reproduciendo and not pausado_por_usuario:
+                ignorar_estados_hasta = time.monotonic() + 2.0
                 if fila_cabecera_video.visible:
                     configurar_modo_visual_video(False)
                     page.update()
+                await asyncio.sleep(0.25)
+                if esta_reproduciendo and not pausado_por_usuario:
+                    try:
+                        await video_player.play()
+                    except Exception:
+                        pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
             try:
@@ -2017,6 +2034,7 @@ def main(page: ft.Page):
                 page.update()
             except Exception:
                 pass
+
 
 
 
