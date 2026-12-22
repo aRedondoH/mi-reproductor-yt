@@ -6082,8 +6082,14 @@ def main(page: ft.Page):
 
 
 
+    lista_lyrics_ui = ft.ListView(
+        expand=True,
+        spacing=4,
+        item_extent=34,
+        padding=ft.Padding.symmetric(vertical=65),
+        auto_scroll=False,
+    )
 
-    lista_lyrics_ui = ft.ListView(expand=True, spacing=6, auto_scroll=False)
 
     def actualizar_resaltado_lyrics(pos_ms):
         nonlocal indice_linea_lrc
@@ -6097,20 +6103,32 @@ def main(page: ft.Page):
                 break
         if nuevo_idx != indice_linea_lrc and 0 <= nuevo_idx < len(lista_lyrics_ui.controls):
             if 0 <= indice_linea_lrc < len(lista_lyrics_ui.controls):
-                prev_txt = lista_lyrics_ui.controls[indice_linea_lrc]
-                prev_txt.color = ft.Colors.GREY_400
+                prev_item = lista_lyrics_ui.controls[indice_linea_lrc]
+                prev_txt = prev_item.content if isinstance(prev_item, ft.Container) else prev_item
+                prev_txt.color = ft.Colors.GREY_500
                 prev_txt.weight = None
                 prev_txt.size = 13
-            curr_txt = lista_lyrics_ui.controls[nuevo_idx]
+            curr_item = lista_lyrics_ui.controls[nuevo_idx]
+            curr_txt = curr_item.content if isinstance(curr_item, ft.Container) else curr_item
             curr_txt.color = ft.Colors.AMBER_300
             curr_txt.weight = ft.FontWeight.BOLD
             curr_txt.size = 15
             indice_linea_lrc = nuevo_idx
             lista_lyrics_ui.update()
-            try:
-                lista_lyrics_ui.scroll_to(key=f"lyr_{nuevo_idx}", duration=250)
-            except Exception:
-                pass
+
+            async def _centrar_linea(idx_target):
+                try:
+                    await lista_lyrics_ui.scroll_to(
+                        offset=max(0, idx_target * 38),
+                        duration=250,
+                        curve=ft.AnimationCurve.EASE_OUT,
+                    )
+                except Exception:
+                    pass
+
+            page.run_task(_centrar_linea, nuevo_idx)
+
+
 
     def cargar_lyrics_cancion_actual(titulo_custom=None):
         nonlocal lineas_lrc_actuales, indice_linea_lrc
@@ -6129,8 +6147,22 @@ def main(page: ft.Page):
                 if lineas_lrc_actuales:
                     for i, (_, texto) in enumerate(lineas_lrc_actuales):
                         lista_lyrics_ui.controls.append(
-                            ft.Text(texto, key=f"lyr_{i}", size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
+                            ft.Container(
+                                key=f"lyr_{i}",
+                                height=34,
+                                alignment=ft.Alignment.CENTER,
+                                content=ft.Text(
+                                    texto,
+                                    size=13,
+                                    color=ft.Colors.GREY_500,
+                                    text_align=ft.TextAlign.CENTER,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            )
                         )
+
+
                 else:
                     for linea in contenido.splitlines():
                         if linea.strip():
@@ -6167,8 +6199,21 @@ def main(page: ft.Page):
                     lineas_lrc_actuales = parsear_lrc(contenido)
                     for i, (_, texto) in enumerate(lineas_lrc_actuales):
                         lista_lyrics_ui.controls.append(
-                            ft.Text(texto, key=f"lyr_{i}", size=13, color=ft.Colors.GREY_400, text_align=ft.TextAlign.CENTER)
+                            ft.Container(
+                                key=f"lyr_{i}",
+                                height=34,
+                                alignment=ft.Alignment.CENTER,
+                                content=ft.Text(
+                                    texto,
+                                    size=13,
+                                    color=ft.Colors.GREY_500,
+                                    text_align=ft.TextAlign.CENTER,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            )
                         )
+
                 else:
                     for linea in contenido.splitlines():
                         if linea.strip():
