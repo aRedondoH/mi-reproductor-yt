@@ -49,6 +49,15 @@ def main(page: ft.Page):
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 0
+    
+    if page.web:
+        sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(getattr(page, "session_id", "") or secrets.token_hex(8)))
+        raiz_sesion = os.path.join(raiz_assets, "sesiones", sid)
+        os.makedirs(raiz_sesion, exist_ok=True)
+    else:
+        raiz_sesion = raiz_assets
+
+    
 
     permisos = fph.PermissionHandler()
     prefs = ft.SharedPreferences()
@@ -222,8 +231,9 @@ def main(page: ft.Page):
     page.services.append(permisos) if hasattr(page, "services") else page.overlay.append(permisos)
 
     raiz_storage = "/storage/emulated/0" if os.path.exists("/storage/emulated/0") else os.path.abspath(".")
-    ruta_actual = os.path.join(raiz_storage, "Download") if os.path.exists("/storage/emulated/0") else os.path.join(raiz_storage, "descargas")
+    ruta_actual = os.path.join(raiz_storage, "Download") if os.path.exists("/storage/emulated/0") else os.path.join(raiz_sesion, "musica")
     os.makedirs(ruta_actual, exist_ok=True)
+
 
     def formatear_ruta_corta(ruta):
         partes = [p for p in os.path.normpath(ruta).split(os.sep) if p]
@@ -2093,6 +2103,10 @@ def main(page: ft.Page):
 
     def al_cerrar_app(e=None):
         limpiar_temporales_stream()
+        if page.web and raiz_sesion != raiz_assets and os.path.isdir(raiz_sesion):
+            import shutil
+            shutil.rmtree(raiz_sesion, ignore_errors=True)
+
 
     page.on_disconnect = al_cerrar_app
     if hasattr(page, "window") and hasattr(page.window, "on_event"):
@@ -2630,7 +2644,7 @@ def main(page: ft.Page):
     radio_proxy_servidor = None
     lbl_estado_radio = ft.Text("Selecciona categoría o busca una emisora", size=12, color=ft.Colors.GREY_400)
 
-    ruta_radios_fav = os.path.join(raiz_assets, ".radios_favoritas.json")
+    ruta_radios_fav = os.path.join(raiz_sesion, ".radios_favoritas.json")
     radios_favoritas = {}
 
     def _cargar_radios_favoritas_disco():
@@ -3434,7 +3448,8 @@ def main(page: ft.Page):
     SP_CTOK_HOST = "clienttoken." + "spotify" + ".com"
     
     
-    ruta_sesion_spotify = os.path.join(raiz_assets, ".spotify_session.json")
+    ruta_sesion_spotify = os.path.join(raiz_sesion, ".spotify_session.json")
+
 
     async def _leer_sp_dc_guardado():
         val = (await prefs.get("spotify_sp_dc") or "").strip()
@@ -4259,7 +4274,7 @@ def main(page: ft.Page):
         ],
     )
    
-    ruta_historial = os.path.join(raiz_assets, ".historial_reproduccion.json")
+    ruta_historial = os.path.join(raiz_sesion, ".historial_reproduccion.json")
     historial_reproduccion = []
     lista_historial_ui = ft.ListView(expand=True, spacing=4, padding=10)
 
@@ -7049,7 +7064,11 @@ def main(page: ft.Page):
 raiz_assets = "/storage/emulated/0" if os.path.exists("/storage/emulated/0") else os.path.abspath("descargas")
 os.makedirs(raiz_assets, exist_ok=True)
 try:
-    ft.run(main, assets_dir=raiz_assets)
+    puerto_web = int(os.environ.get("PORT", "0"))
+    if puerto_web > 0:
+        ft.run(main, assets_dir=raiz_assets, view=ft.AppView.WEB_BROWSER, host="0.0.0.0", port=puerto_web)
+    else:
+        ft.run(main, assets_dir=raiz_assets)
 finally:
     carpeta_cache_final = os.path.join(raiz_assets, ".stream_cache")
     if os.path.isdir(carpeta_cache_final):
@@ -7058,6 +7077,7 @@ finally:
                 os.remove(os.path.join(carpeta_cache_final, f))
             except Exception:
                 pass
+
 
 
 

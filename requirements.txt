@@ -1,0 +1,9 @@
+flet[all]>=1.1.0
+flet-audio
+flet-video
+flet-permission-handler
+flet-notifications
+yt-dlp
+nest-asyncio
+mutagen
+certifi
