@@ -295,7 +295,7 @@ def main(page: ft.Page):
 
     
     
-    lista_canciones_ui = ft.ListView(expand=True, spacing=4)
+    lista_canciones_ui = ft.ListView(expand=True, spacing=4, item_extent=56)
 
     def formatear_tiempo(ms):
         if not ms or ms < 0:
@@ -1592,29 +1592,11 @@ def main(page: ft.Page):
         if cambiando_pista or en_transicion_global or ahora < ignorar_estados_hasta:
             return
 
-        # Si es streaming y se cortó muy pronto (faltan >10s de la duración real), reanudar con el archivo ya completo
-        if (
-            modo_video_yt
-            and url_stream_actual
-            and slider_progreso.max > 15000
-            and slider_progreso.value < (slider_progreso.max - 10000)
-        ):
-            pos_rescate = int(slider_progreso.value)
-            ignorar_estados_hasta = ahora + 2.0
-            stream_completo, _, _ = await obtener_archivo_cache_yt(url_stream_actual)
-            if stream_completo and video_player:
-                video_player.playlist = [ftv.VideoMedia(resource=stream_completo)]
-                video_player.update()
-                await asyncio.sleep(0.15)
-                await video_player.jump_to(0)
-                if pos_rescate > 1000:
-                    await video_player.seek(ft.Duration(milliseconds=pos_rescate))
-                await video_player.play()
-                return
-
         ignorar_estados_hasta = ahora + 1.0
         esta_reproduciendo = False
         await siguiente_cancion(None, auto=True)
+
+
 
 
 
@@ -1735,12 +1717,13 @@ def main(page: ft.Page):
                 descargado = d.get("downloaded_bytes") or 0
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 ruta_tmp = d.get("tmpfilename") or d.get("filename") or ""
-                # Arrancar al llegar al 5% (mínimo 90 KB para asegurar cabecera de audio válida)
-                umbral = max(92160, int(total * 0.08)) if total > 0 else 110000
-                if descargado >= umbral and ruta_tmp and os.path.isfile(ruta_tmp):
-                    info_d = d.get("info_dict") or {}
+                info_d = d.get("info_dict") or {}
+                dur_s = info_d.get("duration") or 0
+                # Solo reproducir archivo parcial si es una sesión larga (>15 min);
+                # para canciones normales esperar al archivo completo evita cortes en el seg 5.
+                if dur_s > 900 and total > 0 and descargado >= int(total * 0.15) and ruta_tmp and os.path.isfile(ruta_tmp):
                     tit = info_d.get("title") or ""
-                    dur_ms = int((info_d.get("duration") or 0) * 1000)
+                    dur_ms = int(dur_s * 1000)
                     src = (
                         ruta_tmp
                         if os.path.exists("/storage/emulated/0")
@@ -1766,6 +1749,8 @@ def main(page: ft.Page):
                     resultado_parcial[2] = dur_ms
                     cache_streams_yt[url_objetivo] = (src, tit, dur_ms, time.monotonic() + 14400)
                 listo_25_event.set()
+
+
 
         def _worker_ytdlp():
             opts = {
@@ -1969,6 +1954,18 @@ def main(page: ft.Page):
                 page.update()
 
         try:
+            if idx_lista is not None:
+                indice_video_yt = idx_lista
+
+            lbl_cancion_actual.value = f"Cargando: {titulo}..."
+            lbl_video_mini.value = titulo
+            slider_progreso.value = 0
+            slider_progreso.max = 100
+            lbl_tiempo.value = "00:00 / 00:00"
+            barra_carga_stream.visible = True
+            await actualizar_notificacion_bloqueo(titulo_custom=titulo)
+
+        
             stream_url, titulo_real, dur_yt_ms = await obtener_archivo_cache_yt(video_url)
             if not stream_url:
                 await _saltar_si_falla("No se pudo obtener el audio.")
@@ -2011,8 +2008,7 @@ def main(page: ft.Page):
                     esta_reproduciendo = True
                     btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
-                    if not app_en_segundo_plano:
-                        page.update()
+                    page.update()
 
                     await asyncio.sleep(0.25)
                     cambiando_pista = False
@@ -6172,9 +6168,11 @@ def main(page: ft.Page):
         page.update()
         if 0 <= indice_actual < len(canciones_locales) and not filtro_biblioteca:
             try:
-                lista_canciones_ui.scroll_to(key=f"song_{indice_actual}", duration=300)
+                lista_canciones_ui.scroll_to(offset=max(0, (indice_actual - 2) * 60), duration=300)
             except Exception:
                 pass
+
+
         if faltan_duraciones and not calculando_duraciones:
             page.run_thread(_leer_duraciones_en_segundo_plano, ruta_actual, list(canciones_locales))
 
