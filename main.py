@@ -4781,10 +4781,12 @@ def main(page: ft.Page):
                     gradient=ft.LinearGradient(
                         begin=ft.Alignment.TOP_LEFT,
                         end=ft.Alignment.BOTTOM_RIGHT,
-                        colors=[color_acento, ft.Colors.BLACK],
+                        colors=[color_acento, "#1A1A2E", "#0F0F0F"],
+                        stops=[0.0, 0.55, 1.0],
                     ),
                     content=ft.Icon(icono_fallback, size=56, color=ft.Colors.WHITE_70),
                 ),
+
                 ft.Container(
                     left=0,
                     right=0,
@@ -5227,6 +5229,104 @@ def main(page: ft.Page):
             status_text.value = "No se encontraron sesiones largas nuevas."
             page.update()
 
+    def _generar_cola_desde_prompt(prompt_usuario):
+        """Convierte cualquier frase o estado de ánimo en una cola de 25 canciones reales."""
+        ctx = ssl._create_unverified_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        cola = []
+        vistos = set()
+
+        # Limpiar conectores comunes en español para extraer la esencia musical
+        limpio = re.sub(
+            r"\b(ponme|quiero|musica|música|canciones|temas|para|de|con|sin|algo|estilo|tipo|que|sean|muy|un|una|el|la|los|las)\b",
+            " ",
+            prompt_usuario.lower(),
+        )
+        consulta_base = " ".join(limpio.split()) or prompt_usuario.strip()
+
+        # 1. Buscar en catálogo musical (iTunes) para obtener canciones limpias de estudio
+        try:
+            it_host = "itunes.apple" + ".com"
+            url_it = f"https://{it_host}/search?term={urllib.parse.quote(consulta_base)}&media=music&entity=song&limit=20"
+            req = urllib.request.Request(url_it, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            for item in (datos.get("results") or []):
+                trk = (item.get("trackName") or "").strip()
+                art = (item.get("artistName") or "").strip()
+                if trk and art and not any(p in trk.lower() for p in ("karaoke", "tribute", "ringtone")):
+                    clave = f"{art.lower()} - {trk.lower()}"
+                    if clave not in vistos:
+                        vistos.add(clave)
+                        cola.append((f"ytsearch1:{art} - {trk}", f"{art} - {trk}"))
+        except Exception:
+            pass
+
+        # 2. Complementar con búsqueda directa en YouTube si faltan temas o es un mood muy específico
+        if len(cola) < 15:
+            try:
+                yt_watch = "https" + "://www." + "youtube" + ".com/watch?v="
+                ydl_opts = {
+                    "extract_flat": "in_playlist",
+                    "quiet": True,
+                    "no_warnings": True,
+                    "ignoreerrors": True,
+                    "nocheckcertificate": True,
+                    "socket_timeout": 8,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    res = ydl.extract_info(f"ytsearch15:{consulta_base} playlist music", download=False)
+                    for entry in ((res or {}).get("entries") or []):
+                        if not entry:
+                            continue
+                        dur = entry.get("duration") or 0
+                        tit = (entry.get("title") or "").strip()
+                        vid_id = entry.get("id") or ""
+                        if 90 <= dur <= 900 and vid_id and tit.lower() not in vistos:
+                            vistos.add(tit.lower())
+                            cola.append((f"{yt_watch}{vid_id}", tit))
+            except Exception:
+                pass
+
+        random.shuffle(cola)
+        return cola[:25]
+
+    async def reproducir_mix_prompt(texto_prompt, descargar=False):
+        nonlocal videos_yt_actuales, indice_video_yt, cambiando_pista
+        prompt = (texto_prompt or "").strip()
+        if not prompt:
+            return
+
+        if descargar:
+            status_text.value = f"Creando y descargando mix: '{prompt}'..."
+            page.update()
+            cola = await asyncio.to_thread(_generar_cola_desde_prompt, prompt)
+            if cola:
+                descargar_cola_canciones(cola, f"Mix {prompt[:20]}")
+            else:
+                status_text.value = "No se encontraron canciones para ese estilo."
+                page.update()
+            return
+
+        cambiando_pista = True
+        lbl_cancion_actual.value = f"Creando mix: {prompt}..."
+        lbl_tiempo.value = "00:00 / 00:00"
+        slider_progreso.max = 100
+        slider_progreso.value = 0
+        barra_carga_stream.visible = True
+        page.update()
+
+        cola = await asyncio.to_thread(_generar_cola_desde_prompt, prompt)
+        if not cola:
+            cambiando_pista = False
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = "No se encontraron canciones para ese prompt."
+            page.update()
+            return
+
+        videos_yt_actuales = cola
+        indice_video_yt = 0
+        await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
 
 
 
@@ -5312,6 +5412,92 @@ def main(page: ft.Page):
             filas_grid.append(ft.Row(spacing=8, controls=fila_items))
 
         lista_sugerencias_ui.controls.append(ft.Column(spacing=8, controls=filas_grid))
+        
+        # --- BLOQUE GENERADOR DE MIX POR PROMPT LIBRE ---
+        txt_prompt_mix = ft.TextField(
+            hint_text="Ej: Techno oscuro para conducir de noche...",
+            expand=True,
+            height=42,
+            text_size=13,
+            bgcolor=ft.Colors.BLACK_54,
+            border=ft.OutlineInputBorder(border_radius=10),
+            content_padding=ft.Padding.symmetric(horizontal=12, vertical=0),
+            on_submit=lambda e: page.run_task(reproducir_mix_prompt, e.control.value, False),
+        )
+
+
+
+        chips_prompts_rapidos = [
+            ("🌙 Conducir de noche", "electronic night drive melodic"),
+            ("⚡ Gym / Energía", "workout high energy hits"),
+            ("🌅 Chill Sunset", "afro house chill sunset"),
+            ("🔊 Techno Club", "peak time hard techno"),
+            ("🎸 Rock Clásico", "classic rock anthems"),
+        ]
+
+        fila_chips_mood = ft.Row(
+            scroll=ft.ScrollMode.AUTO,
+            spacing=6,
+            controls=[
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+                    bgcolor=ft.Colors.with_opacity(0.18, ft.Colors.WHITE),
+                    border_radius=16,
+                    border=ft.Border.all(1, ft.Colors.GREY_700),
+                    ink=True,
+                    on_click=lambda _, q=query_chip: page.run_task(reproducir_mix_prompt, q, False),
+                    content=ft.Text(etiqueta, size=11, color=ft.Colors.WHITE),
+                )
+                for etiqueta, query_chip in chips_prompts_rapidos
+            ],
+        )
+
+        tarjeta_dj_prompt = ft.Container(
+            padding=12,
+            border_radius=14,
+            gradient=ft.LinearGradient(
+                begin=ft.Alignment.TOP_LEFT,
+                end=ft.Alignment.BOTTOM_RIGHT,
+                colors=["#1E3A2F", "#121212"],
+            ),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.GREEN_400)),
+            content=ft.Column(
+                spacing=8,
+                controls=[
+                    ft.Row(
+                        spacing=6,
+                        controls=[
+                            ft.Icon(ft.Icons.AUTO_AWESOME, color=ft.Colors.GREEN_400, size=18),
+                            ft.Text("Crea tu sesión a medida", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=6,
+                        controls=[
+                            txt_prompt_mix,
+                            ft.IconButton(
+                                icon=ft.Icons.PLAY_ARROW_ROUNDED,
+                                bgcolor=ft.Colors.GREEN_500,
+                                icon_color=ft.Colors.BLACK,
+                                tooltip="Reproducir mix",
+                                on_click=lambda _: page.run_task(reproducir_mix_prompt, txt_prompt_mix.value, False),
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.DOWNLOAD_ROUNDED,
+                                bgcolor=ft.Colors.GREY_800,
+                                icon_color=ft.Colors.WHITE,
+                                tooltip="Descargar mix",
+                                on_click=lambda _: page.run_task(reproducir_mix_prompt, txt_prompt_mix.value, True),
+                            ),
+                        ],
+                    ),
+                    fila_chips_mood,
+                ],
+            ),
+        )
+        lista_sugerencias_ui.controls.append(tarjeta_dj_prompt)
+        # ------------------------------------------------
+
 
         tarjetas_mixes = []
         paleta_spotify = [
@@ -5565,6 +5751,7 @@ def main(page: ft.Page):
         ),
         content=lista_sugerencias_ui,
     )
+
 
 
 
