@@ -1519,7 +1519,7 @@ def main(page: ft.Page):
 
 
     async def on_video_position_change(e):
-        nonlocal ultimo_guardado_pos, indice_actual, indice_video_yt, url_stream_actual
+        nonlocal ultimo_guardado_pos, indice_actual, indice_video_yt, url_stream_actual, ignorar_estados_hasta
         if lbl_tiempo.value == "EN DIRECTO":
             return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
