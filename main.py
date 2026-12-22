@@ -171,7 +171,7 @@ def main(page: ft.Page):
 
                     options=ftn.NotificationOptions(
                         android=ftn.AndroidOptions(
-                            ongoing=reproduciendo,
+                            ongoing=True,
                             auto_cancel=False,
                             silent=True,
                             only_alert_once=True,
@@ -179,6 +179,7 @@ def main(page: ft.Page):
                             category=ftn.AndroidCategory.TRANSPORT,
                             visibility=ftn.AndroidVisibility.PUBLIC,
                         )
+
                     ),
 
                 ),
@@ -1708,12 +1709,13 @@ def main(page: ft.Page):
     cache_streams_yt = {}
     descargas_en_curso_yt = {}
 
+
     def _descargar_a_cache_sync(url_objetivo):
         ahora = time.monotonic()
         if url_objetivo in cache_streams_yt:
             src_cache, tit_cache, dur_cache, expira = cache_streams_yt[url_objetivo]
             ruta_real = os.path.join(raiz_assets, src_cache.lstrip("/")) if src_cache.startswith("/.stream_cache") else src_cache
-            if ahora < expira and os.path.isfile(ruta_real):
+            if ahora < expira and os.path.isfile(ruta_real) and os.path.getsize(ruta_real) > 10000:
                 return src_cache, tit_cache, dur_cache
 
         carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
@@ -1732,47 +1734,47 @@ def main(page: ft.Page):
         except Exception:
             pass
 
-        listo_25_event = threading.Event()
-        resultado_parcial = [None, "", 0]
-        fallo_descarga = [False]
+        opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "nocheckcertificate": True,
+            "noplaylist": True,
+            "nopart": True,
+            "socket_timeout": 10,
+            "retries": 2,
+            "default_search": "ytsearch1",
+            "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
+        }
 
-        def _hook_progreso(d):
-            if d.get("status") == "downloading":
-                descargado = d.get("downloaded_bytes") or 0
-                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                ruta_tmp = d.get("tmpfilename") or d.get("filename") or ""
-                info_d = d.get("info_dict") or {}
-                dur_s = info_d.get("duration") or 0
-                # Solo reproducir archivo parcial si es una sesión larga (>15 min);
-                # para canciones normales esperar al archivo completo evita cortes en el seg 5.
-                if dur_s > 900 and total > 0 and descargado >= int(total * 0.15) and ruta_tmp and os.path.isfile(ruta_tmp):
-                    tit = info_d.get("title") or ""
-                    dur_ms = int(dur_s * 1000)
-                    src = (
-                        ruta_tmp
-                        if os.path.exists("/storage/emulated/0")
-                        else f"/.stream_cache/{os.path.basename(ruta_tmp)}"
-                    )
-                    resultado_parcial[0] = src
-                    resultado_parcial[1] = tit
-                    resultado_parcial[2] = dur_ms
-                    listo_25_event.set()
-            elif d.get("status") == "finished":
-                ruta_fin = d.get("filename") or ""
-                info_d = d.get("info_dict") or {}
-                tit = info_d.get("title") or ""
-                dur_ms = int((info_d.get("duration") or 0) * 1000)
-                if ruta_fin and os.path.isfile(ruta_fin):
-                    src = (
-                        ruta_fin
-                        if os.path.exists("/storage/emulated/0")
-                        else f"/.stream_cache/{os.path.basename(ruta_fin)}"
-                    )
-                    resultado_parcial[0] = src
-                    resultado_parcial[1] = tit
-                    resultado_parcial[2] = dur_ms
-                    cache_streams_yt[url_objetivo] = (src, tit, dur_ms, time.monotonic() + 14400)
-                listo_25_event.set()
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url_objetivo, download=True)
+                if info and "entries" in info:
+                    entries = [e for e in (info.get("entries") or []) if e]
+                    info = entries[0] if entries else None
+                if info:
+                    ruta_local = ydl.prepare_filename(info)
+                    if not os.path.isfile(ruta_local):
+                        vid_id = info.get("id") or ""
+                        for f in os.listdir(carpeta_cache):
+                            if vid_id and vid_id in f and not f.endswith(".part"):
+                                ruta_local = os.path.join(carpeta_cache, f)
+                                break
+                    if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 0:
+                        src_final = (
+                            ruta_local
+                            if os.path.exists("/storage/emulated/0")
+                            else f"/.stream_cache/{os.path.basename(ruta_local)}"
+                        )
+                        tit_final = info.get("title", "")
+                        dur_final = int((info.get("duration") or 0) * 1000)
+                        cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
+                        return src_final, tit_final, dur_final
+        except Exception:
+            pass
+        return None, "", 0
+
 
 
 
@@ -2061,16 +2063,14 @@ def main(page: ft.Page):
         if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE):
             app_en_segundo_plano = True
             if video_player and esta_reproduciendo and not pausado_por_usuario:
-                ignorar_estados_hasta = time.monotonic() + 2.0
+                ignorar_estados_hasta = time.monotonic() + 2.5
                 if fila_cabecera_video.visible:
                     configurar_modo_visual_video(False)
                     page.update()
-                await asyncio.sleep(0.25)
-                if esta_reproduciendo and not pausado_por_usuario:
-                    try:
-                        await video_player.play()
-                    except Exception:
-                        pass
+                try:
+                    await video_player.play()
+                except Exception:
+                    pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
             try:
@@ -2081,6 +2081,7 @@ def main(page: ft.Page):
                 page.update()
             except Exception:
                 pass
+
 
 
 
@@ -6645,15 +6646,16 @@ def main(page: ft.Page):
             ruta_silencio = await asyncio.to_thread(_crear_wav_silencio_sensor)
             try:
                 ctx_sensor = fta.AudioContext(
-                    focus=fta.AudioFocus.NONE,
+                    focus=fta.AudioFocus.GAIN,
                     respect_silence=False,
-                    stay_awake=False,
+                    stay_awake=True,
                 )
             except TypeError:
                 ctx_sensor = fta.AudioContext(
-                    focus=fta.AudioFocus.NONE,
+                    focus=fta.AudioFocus.GAIN,
                     respect_silence=False,
                 )
+
 
             _sensor_bt_audio = fta.Audio(
                 src=ruta_silencio,
