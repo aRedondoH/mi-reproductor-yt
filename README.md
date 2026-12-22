@@ -7,7 +7,7 @@
 ## 📲 Descargar para Android
 Obtén siempre la última compilación automática desde aquí:
 
-[![Descargar APK](https://shields.io)](https://github.com)
+[![Descargar APK](https://shields.io)](https://github.com/aRedondoH/mi-reproductor-yt/releases/download/v1.0.0/ar-playerVersionEstableV4.apk)
 
 ### Cómo instalarla
 1. Pulsa el botón verde **Descargar APK** y descarga el archivo `.apk` desde la sección **Assets**.
