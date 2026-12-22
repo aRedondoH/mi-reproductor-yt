@@ -1,6 +1,6 @@
 # 🎵 AR Player
 
-> Reproductor ligero todo en uno para Android con reproducción en segundo plano, integración con Spotify, radio en directo y descarga de música y listas de reproducción, **SIN PUBLICIDAD** :-).
+> Reproductor ligero todo en uno para Android con reproducción en segundo plano, integración con Spotify, radio en directo con buffer anti-cortes, descarga de música y listas de reproducción, **SIN PUBLICIDAD** :-).
 
 ---
 
@@ -19,13 +19,21 @@ Obtén siempre la última compilación automática desde aquí:
 
 ## ✨ Características principales
 
-* 🎧 **Audio en segundo plano y pantalla bloqueada:** Sigue escuchando con la pantalla apagada o usando otras apps, con controles multimedia en la barra de notificaciones.
-* 🟢 **Integración con Spotify:** Conecta tu cuenta (incluso gratuita) para reproducir tus playlists directamente, descargar listas individuales o bajar **todas tus listas de reproducción** de una vez.
-* 🔥 **Pestaña "Para ti" (Sugerencias):** Genera mixes personalizados con canciones sueltas basados en tu historial de escucha, además de acceso directo al **Top 50: Lo más escuchado**.
-* 📻 **Radio en directo + Identificador (estilo Shazam):** Escucha cientos de emisoras de radio online e identifica en segundos la canción que está sonando para buscarla o descargarla.
-* 📜 **Letras sincronizadas (Lyrics) y carátulas:** Descarga e incrusta automáticamente las portadas de tus canciones y sigue la letra sincronizada en tiempo real.
-* 🕒 **Historial y cola de reproducción:** Accede rápidamente a todo lo que has escuchado recientemente y gestiona la lista en curso.
-* 📥 **Descargas multihilo:** Descarga canciones sueltas o playlists completas en formato `.m4a` de alta calidad.
+* 🔥 **Pestaña "Para ti" inteligente:**
+  * **Crea tu sesión a medida (Prompt libre):** Escribe cualquier estado de ánimo o estilo (ej. *"Techno oscuro para conducir de noche"*) o elige un chip rápido para generar al instante una sesión de 25 temas lista para reproducir o descargar.
+  * **Daily Mixes y Radar:** Mixes automáticos basados en tus artistas escuchados, **Radar de Novedades**, **Sesiones largas / DJ Sets recientes**, **Top 50: España**, **En bucle** y **Qué escucha tu artista o famoso**.
+* 📂 **Mi Música (Biblioteca local):** Explora carpetas y subcarpetas, filtra canciones al instante, descarga carátulas y letras en lote y retoma automáticamente la última canción y posición donde la dejaste.
+* 🔎 **Buscador dual (YouTube + Spotify):** Alterna con un toque entre buscar vídeos/playlists en YouTube o canciones/listas en Spotify para reproducir en streaming o descargar.
+* 📻 **Radio en directo + Shazam:**
+  * **Buffer circular anti-cortes:** Mantiene un colchón de audio en memoria y reconecta automáticamente si pierdes cobertura en el metro o túneles.
+  * **Identificador de canciones:** Reconoce en segundos lo que suena en la radio para buscarlo o descargarlo en `.m4a`.
+  * **Emisoras favoritas** y filtro por países y géneros musicales.
+* 🎚️ **Herramientas DJ**
+  * **Transición automática (Crossfade):** Fundido suave configurable entre 2 y 20 segundos al cambiar de canción.
+* 🚗 **Modo Coche:** Interfaz simplificada con carátula grande y botones de gran tamaño para controlar la música de forma segura mientras conduces.
+* 📜 **Letras sincronizadas (Karaoke):** Sigue la letra centrada automáticamente en la frase que está sonando tanto en canciones locales como en streaming.
+* 🎧 **Segundo plano, notificaciones y Bluetooth:** Controles multimedia persistentes en la barra de notificaciones, reproducción con pantalla bloqueada y pausa automática al desconectar o guardar los auriculares Bluetooth.
+* 📥 **Descargas multihilo:** Descarga canciones sueltas, mixes generados o todas tus playlists de Spotify organizadas por carpetas en formato `.m4a`.
 
 ---
 
