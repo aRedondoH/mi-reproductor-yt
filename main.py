@@ -304,7 +304,8 @@ def main(page: ft.Page):
         return f"{s // 60:02d}:{s % 60:02d}"
 
     async def on_position_changed(e: fta.AudioPositionChangeEvent):
-        nonlocal ultimo_guardado_pos
+        nonlocal ultimo_guardado_pos, ignorar_estados_hasta
+
         if lbl_tiempo.value == "EN DIRECTO":
             return
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
@@ -314,6 +315,17 @@ def main(page: ft.Page):
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
 
             _comprobar_transicion_global(pos_ms)
+            if (
+                modo_video_yt
+                and esta_reproduciendo
+                and not cambiando_pista
+                and not en_transicion_global
+                and time.monotonic() >= ignorar_estados_hasta
+                and pos_ms >= (slider_progreso.max - 500)
+            ):
+                ignorar_estados_hasta = time.monotonic() + 2.5
+                page.run_task(siguiente_cancion, None, True)
+
             ahora = time.monotonic()
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
                 ultimo_guardado_pos = ahora
@@ -1548,9 +1560,21 @@ def main(page: ft.Page):
                 slider_progreso.value = min(pos_ms, slider_progreso.max)
                 lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
                 _comprobar_transicion_global(pos_ms)
+
+                if (
+                    modo_video_yt
+                    and esta_reproduciendo
+                    and not cambiando_pista
+                    and not en_transicion_global
+                    and time.monotonic() >= ignorar_estados_hasta
+                    and pos_ms >= (slider_progreso.max - 600)
+                ):
+                    ignorar_estados_hasta = time.monotonic() + 2.5
+                    page.run_task(siguiente_cancion, None, True)
             else:
                 slider_progreso.value = 0
                 lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / --:--"
+
 
             ahora = time.monotonic()
             if esta_reproduciendo and not modo_video_yt and (ahora - ultimo_guardado_pos) >= 3.0:
@@ -1928,6 +1952,7 @@ def main(page: ft.Page):
             actualizar_panel_caratula()
         if tabs.selected_index == 7:
             actualizar_vista_coche()
+        await actualizar_notificacion_bloqueo(titulo_custom=titulo)
         page.update()
 
         async def _saltar_si_falla(motivo):
@@ -1952,18 +1977,9 @@ def main(page: ft.Page):
                 lbl_cancion_actual.value = "Error al reproducir"
                 status_busqueda.value = f"Error: {motivo[:65]}"
                 page.update()
-
+                
         try:
-            if idx_lista is not None:
-                indice_video_yt = idx_lista
-
-            lbl_cancion_actual.value = f"Cargando: {titulo}..."
-            lbl_video_mini.value = titulo
-            slider_progreso.value = 0
-            slider_progreso.max = 100
-            lbl_tiempo.value = "00:00 / 00:00"
-            barra_carga_stream.visible = True
-            await actualizar_notificacion_bloqueo(titulo_custom=titulo)
+            
 
         
             stream_url, titulo_real, dur_yt_ms = await obtener_archivo_cache_yt(video_url)
@@ -2014,13 +2030,20 @@ def main(page: ft.Page):
                     cambiando_pista = False
                     ignorar_estados_hasta = time.monotonic() + 0.5
             else:
+                cambiando_pista = True
+                ignorar_estados_hasta = time.monotonic() + 1.2
                 audio_player.src = stream_url
                 audio_player.update()
                 await asyncio.sleep(0.1)
                 await audio_player.play()
                 esta_reproduciendo = True
                 btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                 page.update()
+                await asyncio.sleep(0.25)
+                cambiando_pista = False
+                ignorar_estados_hasta = time.monotonic() + 0.5
+
 
             registrar_en_historial(titulo_final, "stream", video_url)
             barra_carga_stream.visible = False
@@ -6167,14 +6190,20 @@ def main(page: ft.Page):
 
         page.update()
         if 0 <= indice_actual < len(canciones_locales) and not filtro_biblioteca:
-            try:
-                lista_canciones_ui.scroll_to(offset=max(0, (indice_actual - 2) * 60), duration=300)
-            except Exception:
-                pass
-
-
+            async def _scroll_diferido():
+                await asyncio.sleep(0.15)
+                try:
+                    lista_canciones_ui.scroll_to(
+                        offset=max(0, (indice_actual - 2) * 60),
+                        duration=300,
+                    )
+                except Exception:
+                    pass
+            page.run_task(_scroll_diferido)
         if faltan_duraciones and not calculando_duraciones:
             page.run_thread(_leer_duraciones_en_segundo_plano, ruta_actual, list(canciones_locales))
+
+
 
     def actualizar_lista_cola_ui():
         lista_cola_ui.controls.clear()
