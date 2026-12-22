@@ -7060,11 +7060,10 @@ def main(page: ft.Page):
     page.run_task(inicializar_app)
 
 
-
 raiz_assets = "/storage/emulated/0" if os.path.exists("/storage/emulated/0") else os.path.abspath("descargas")
 os.makedirs(raiz_assets, exist_ok=True)
 try:
-    puerto_web = int(os.environ.get("PORT", "0"))
+    puerto_web = int(os.environ.get("PORT", "7860" if os.environ.get("SPACE_ID") else "0"))
     if puerto_web > 0:
         ft.run(main, assets_dir=raiz_assets, view=ft.AppView.WEB_BROWSER, host="0.0.0.0", port=puerto_web)
     else:
@@ -7077,6 +7076,7 @@ finally:
                 os.remove(os.path.join(carpeta_cache_final, f))
             except Exception:
                 pass
+
 
 
 
