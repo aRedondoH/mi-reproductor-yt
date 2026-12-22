@@ -115,7 +115,7 @@ def main(page: ft.Page):
 
     async def _enviar_notificacion_async(titulo, ruta_caratula, reproduciendo):
         nonlocal ultima_caratula_cache
-        await asyncio.sleep(0.15)
+        
 
         texto_boton = "   ❚❚   " if reproduciendo else "   ▶   "
         large_icon = None
@@ -171,7 +171,8 @@ def main(page: ft.Page):
 
                     options=ftn.NotificationOptions(
                         android=ftn.AndroidOptions(
-                            ongoing=False,
+                            ongoing=reproduciendo,
+                            auto_cancel=False,
                             silent=True,
                             only_alert_once=True,
                             large_icon=large_icon,
@@ -179,6 +180,7 @@ def main(page: ft.Page):
                             visibility=ftn.AndroidVisibility.PUBLIC,
                         )
                     ),
+
                 ),
                 timeout=1.5,
             )
@@ -202,11 +204,15 @@ def main(page: ft.Page):
             return
 
         if tarea_notif_pendiente and not tarea_notif_pendiente.done():
-            tarea_notif_pendiente.cancel()
+            try:
+                await tarea_notif_pendiente
+            except Exception:
+                pass
 
         tarea_notif_pendiente = page.run_task(
             _enviar_notificacion_async, titulo, ruta_caratula, esta_reproduciendo
         )
+
 
 
 
@@ -303,9 +309,10 @@ def main(page: ft.Page):
             return
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
         pos_ms = max(0, pos_ms)
-        if not arrastrando_slider and slider_progreso.max > 0:
+        if not arrastrando_slider and slider_progreso.max > 1000:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
+
             _comprobar_transicion_global(pos_ms)
             ahora = time.monotonic()
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
@@ -497,8 +504,7 @@ def main(page: ft.Page):
         if tabs.selected_index == 7:
             actualizar_vista_coche()
 
-        if not app_en_segundo_plano:
-            actualizar_lista_ui()
+        actualizar_lista_ui()
 
         await asyncio.sleep(0.15)
         if mi_token != token_reproduccion:
@@ -1538,14 +1544,13 @@ def main(page: ft.Page):
                 page.run_task(actualizar_notificacion_bloqueo)
 
         if not arrastrando_slider:
-            if pos_ms > slider_progreso.max and slider_progreso.max <= 100:
-                slider_progreso.max = pos_ms + 1000
-            if slider_progreso.max > 0:
+            if slider_progreso.max > 1000:
                 slider_progreso.value = min(pos_ms, slider_progreso.max)
-            dur_mostrar = slider_progreso.max if slider_progreso.max > 100 else 0
-            lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(dur_mostrar)}"
-            if dur_mostrar > 0:
+                lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
                 _comprobar_transicion_global(pos_ms)
+            else:
+                slider_progreso.value = 0
+                lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / --:--"
 
             ahora = time.monotonic()
             if esta_reproduciendo and not modo_video_yt and (ahora - ultimo_guardado_pos) >= 3.0:
@@ -2052,9 +2057,12 @@ def main(page: ft.Page):
             try:
                 if radio_actual_url:
                     actualizar_resaltado_radios()
+                else:
+                    actualizar_lista_ui()
                 page.update()
             except Exception:
                 pass
+
 
 
 
@@ -5986,10 +5994,14 @@ def main(page: ft.Page):
 
     btn_ver_lyrics = ft.IconButton(
         icon=ft.Icons.LYRICS_OUTLINED,
-        icon_size=24,
+        icon_size=20,
+        padding=0,
+        width=32,
+        height=32,
         tooltip="Ver lyrics",
         on_click=toggle_panel_lyrics,
     )
+
     
     panel_cola_abierto = False
     lista_cola_ui = ft.ListView(expand=True, spacing=2)
@@ -6127,10 +6139,13 @@ def main(page: ft.Page):
                 )
 
             fila_cancion = ft.Container(
+                key=f"song_{i}",
                 bgcolor=ft.Colors.with_opacity(0.22, ft.Colors.AMBER_400) if es_actual else ft.Colors.TRANSPARENT,
                 border=ft.Border.all(1.5, ft.Colors.AMBER_400) if es_actual else None,
                 border_radius=8,
                 padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                # ... resto de tu ListTile igual ...
+
                 content=ft.ListTile(
                     dense=True,
                     content_padding=ft.Padding.all(0),
@@ -6155,6 +6170,11 @@ def main(page: ft.Page):
             lista_canciones_ui.controls.append(fila_cancion)
 
         page.update()
+        if 0 <= indice_actual < len(canciones_locales) and not filtro_biblioteca:
+            try:
+                lista_canciones_ui.scroll_to(key=f"song_{indice_actual}", duration=300)
+            except Exception:
+                pass
         if faltan_duraciones and not calculando_duraciones:
             page.run_thread(_leer_duraciones_en_segundo_plano, ruta_actual, list(canciones_locales))
 
@@ -6445,20 +6465,24 @@ def main(page: ft.Page):
     )
 
 
-    fila_titulo_reproductor = ft.Row([
-        ft.Container(
-            content=ft.Row([
-                ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color=ft.Colors.AMBER_300),
-                ft.Container(content=lbl_cancion_actual, expand=True),
-            ], spacing=6),
-            expand=True,
-            ink=True,
-            on_click=toggle_panel_caratula,
-            tooltip="Toca para ver carátula y velocidad",
-        ),
-        lbl_tiempo,
-    ])
-
+    fila_titulo_reproductor = ft.Row(
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        spacing=4,
+        controls=[
+            ft.Container(
+                content=ft.Row([
+                    ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color=ft.Colors.AMBER_300),
+                    ft.Container(content=lbl_cancion_actual, expand=True),
+                ], spacing=6),
+                expand=True,
+                ink=True,
+                on_click=toggle_panel_caratula,
+                tooltip="Toca para ver carátula y velocidad",
+            ),
+            btn_ver_lyrics,
+            lbl_tiempo,
+        ],
+    )
 
     fila_controles_centrales = ft.Row(
         [
@@ -6472,10 +6496,11 @@ def main(page: ft.Page):
     )
 
     fila_controles_derechos = ft.Row(
-        [btn_repetir, btn_ver_lyrics],
+        [btn_repetir],
         spacing=0,
         tight=True,
     )
+
     
     reproductor_minimizado = False
 
@@ -6730,13 +6755,18 @@ def main(page: ft.Page):
             idx_restaurar = canciones_locales.index(ultima_cancion)
             pos_ms = int(ultima_pos or 0)
             await reproducir_indice(idx_restaurar)
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.35)
+            try:
+                lista_canciones_ui.scroll_to(key=f"song_{idx_restaurar}", duration=300)
+            except Exception:
+                pass
             if pos_ms > 0:
                 destino = ft.Duration(milliseconds=pos_ms)
                 if video_player:
                     await video_player.seek(destino)
                 else:
                     await audio_player.seek(destino)
+
 
 
 
