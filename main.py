@@ -44,6 +44,16 @@ except ImportError:
 
 from concurrent.futures import ThreadPoolExecutor
 
+try:
+    import spaces
+
+    @spaces.GPU
+    def _dummy_gpu():
+        return None
+except Exception:
+    pass
+
+
 def main(page: ft.Page):
     page.title = "AR Player"
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
@@ -1864,23 +1874,30 @@ def main(page: ft.Page):
     pistas_en_playlist_nativa = 0
 
     async def _sincronizar_playlist_stream_nativa(token_esperado=None):
-        """Añade a la cola nativa de media_kit las pistas siguientes ya cacheadas sin cortar la reproducción."""
+        """Añade a la cola nativa de video_player las pistas siguientes ya cacheadas."""
         nonlocal pistas_en_playlist_nativa
         if token_esperado is not None and token_esperado != token_cola_stream:
             return
         if not video_player or not modo_video_yt or not videos_yt_actuales:
             return
         try:
-            for idx in range(base_idx_stream_nativa + pistas_en_playlist_nativa, len(videos_yt_actuales)):
+            hubo_nuevas = False
+            if video_player.playlist is None:
+                video_player.playlist = []
+            for idx in range(base_idx_stream_nativa + len(video_player.playlist), len(videos_yt_actuales)):
                 v_url, _ = videos_yt_actuales[idx]
                 if v_url in cache_streams_yt:
                     src_cache, _, _, _ = cache_streams_yt[v_url]
-                    await video_player.add(ftv.VideoMedia(resource=src_cache))
-                    pistas_en_playlist_nativa += 1
+                    video_player.playlist.append(ftv.VideoMedia(resource=src_cache))
+                    pistas_en_playlist_nativa = len(video_player.playlist)
+                    hubo_nuevas = True
                 else:
                     break
+            if hubo_nuevas and not app_en_segundo_plano:
+                video_player.update()
         except Exception:
             pass
+
 
 
     async def precargar_siguiente_yt(token_esperado=None):
@@ -1968,7 +1985,9 @@ def main(page: ft.Page):
         if tabs.selected_index == 7:
             actualizar_vista_coche()
         await actualizar_notificacion_bloqueo(titulo_custom=titulo)
-        page.update()
+        if not app_en_segundo_plano:
+            page.update()
+
 
         async def _saltar_si_falla(motivo):
             nonlocal cambiando_pista, indice_video_yt
@@ -2018,25 +2037,39 @@ def main(page: ft.Page):
                     ignorar_estados_hasta = time.monotonic() + 1.5
                     playlist_local_cargada = False
 
-                    configurar_modo_visual_video(False)
-                    modo_video_yt = True
+                    try:
+                        configurar_modo_visual_video(False)
+                        modo_video_yt = True
 
-                    idx_nativo = (indice_video_yt - base_idx_stream_nativa) if indice_video_yt >= base_idx_stream_nativa else -1
-                    if 0 <= idx_nativo < pistas_en_playlist_nativa:
-                        await video_player.jump_to(idx_nativo)
-                        await video_player.play()
-                    else:
-                        base_idx_stream_nativa = max(0, indice_video_yt)
-                        try:
-                            await video_player.pause()
-                        except Exception:
-                            pass
-                        video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
-                        pistas_en_playlist_nativa = 1
-                        video_player.update()
-                        await asyncio.sleep(0.1)
-                        await video_player.jump_to(0)
-                        await video_player.play()
+                        idx_nativo = (indice_video_yt - base_idx_stream_nativa) if indice_video_yt >= base_idx_stream_nativa else -1
+                        if 0 <= idx_nativo < len(video_player.playlist or []):
+                            await video_player.jump_to(idx_nativo)
+                            await video_player.play()
+                        else:
+                            base_idx_stream_nativa = max(0, indice_video_yt)
+                            try:
+                                await video_player.pause()
+                            except Exception:
+                                pass
+                            video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
+                            pistas_en_playlist_nativa = 1
+                            video_player.update()
+                            await asyncio.sleep(0.1)
+                            await video_player.jump_to(0)
+                            await video_player.play()
+
+                        if pitch_porcentaje != 0.0:
+                            _aplicar_pitch_al_motor()
+                        esta_reproduciendo = True
+                        btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                        btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                        if not app_en_segundo_plano:
+                            page.update()
+                    finally:
+                        await asyncio.sleep(0.25)
+                        cambiando_pista = False
+                        ignorar_estados_hasta = time.monotonic() + 0.5
+
 
             else:
                 cambiando_pista = True
