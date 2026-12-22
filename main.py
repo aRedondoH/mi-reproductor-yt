@@ -1348,7 +1348,7 @@ def main(page: ft.Page):
 
     def iniciar_descarga_desde_busqueda(url_destino, hilos):
         url_input.value = url_destino
-        tabs.selected_index = 2
+        tabs.selected_index = 4
         page.update()
         threading.Thread(target=descargar_playlist, args=(url_destino, hilos), daemon=True).start()
 
@@ -3348,7 +3348,7 @@ def main(page: ft.Page):
             _cerrar_dlg(dlg_detectada)
             if q:
                 busqueda_input.value = q
-                tabs.selected_index = 1
+                tabs.selected_index = 2
                 buscar_youtube_click()
 
         dlg_detectada = ft.AlertDialog(
@@ -3872,7 +3872,7 @@ def main(page: ft.Page):
             page.update()
             return
 
-        tabs.selected_index = 2
+        tabs.selected_index = 4
         page.update()
 
         def _lanzar_descarga_spotify():
@@ -4016,7 +4016,7 @@ def main(page: ft.Page):
             page.update()
             return
 
-        tabs.selected_index = 2
+        tabs.selected_index = 4
         page.update()
 
         def _lanzar_descarga_masiva():
@@ -4662,7 +4662,7 @@ def main(page: ft.Page):
     def descargar_cola_canciones(cola_canciones, nombre_lista="Lista sugerida"):
         if not cola_canciones:
             return
-        tabs.selected_index = 2
+        tabs.selected_index = 4
         page.update()
 
         def _tarea_descarga_cola():
@@ -5833,7 +5833,7 @@ def main(page: ft.Page):
     def al_cambiar_pestana(e):
         idx = e.control.selected_index
         barra_reproductor.visible = (idx != 7)
-        if idx == 6:
+        if idx == 0:
             generar_sugerencias_historial()
         elif idx == 7:
             actualizar_vista_coche()
@@ -5854,13 +5854,13 @@ def main(page: ft.Page):
                             expand=True,
                             scrollable=True,
                             tabs=[
+                                ft.Tab(label="Para ti", icon=ft.Icons.HEADPHONES_ROUNDED),
                                 ft.Tab(label="Mi Música", icon=ft.Icons.LIBRARY_MUSIC),
                                 ft.Tab(label="Buscar", icon=ft.Icons.SEARCH),
-                                ft.Tab(label="Descargar", icon=ft.Icons.CLOUD_DOWNLOAD),
                                 ft.Tab(label="Radio", icon=ft.Icons.RADIO),
+                                ft.Tab(label="Descargar", icon=ft.Icons.CLOUD_DOWNLOAD),
                                 ft.Tab(label="Spotify", icon=ft.Icons.ALBUM),
                                 ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
-                                ft.Tab(label="Para ti", icon=ft.Icons.HEADPHONES_ROUNDED),
                                 ft.Tab(
                                     label="Coche",
                                     icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color=ft.Colors.AMBER_300),
@@ -5878,13 +5878,13 @@ def main(page: ft.Page):
                 ft.TabBarView(
                     expand=True,
                     controls=[
+                        vista_sugerencias,
                         vista_biblioteca,
                         vista_buscador,
-                        vista_descargador,
                         vista_radio,
+                        vista_descargador,
                         vista_spotify,
                         vista_historial,
-                        vista_sugerencias,
                         vista_coche,
                         vista_opciones,
                     ],
@@ -5892,6 +5892,7 @@ def main(page: ft.Page):
             ],
         ),
     )
+
 
 
 
