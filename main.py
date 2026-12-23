@@ -346,8 +346,10 @@ def main(page: ft.Page):
                 and not cambiando_pista
                 and not en_transicion_global
                 and time.monotonic() >= ignorar_estados_hasta
+                and pos_ms > 5000
                 and pos_ms >= (slider_progreso.max - 500)
             ):
+
                 ignorar_estados_hasta = time.monotonic() + 2.5
                 page.run_task(siguiente_cancion, None, True)
 
@@ -520,13 +522,17 @@ def main(page: ft.Page):
 
     async def reproducir_indice(indice):
         nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada, playlist_stream_cargada, token_cola_stream
-        
+        if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
+            return
+
+        indice_actual = indice
         token_reproduccion += 1
         token_cola_stream += 1
         mi_token = token_reproduccion
         cambiando_pista = True
         modo_video_yt = False
         playlist_stream_cargada = False
+
 
         await cortar_todo_audio(detener_radio=True)
         if mi_token != token_reproduccion:
@@ -1856,17 +1862,17 @@ def main(page: ft.Page):
 
         es_busqueda = url_objetivo.startswith("ytsearch")
         termino_limpio = re.sub(r"^ytsearch\d*:", "", url_objetivo).strip()
-        consulta_real = f"ytsearch4:{termino_limpio} audio" if es_busqueda else url_objetivo
+        consulta_real = f"ytsearch3:{termino_limpio} audio" if es_busqueda else url_objetivo
 
         info_descargada = None
         ydl_usado = None
 
-        # 1. Buscar canción original en YouTube (mismos clientes estables + rotación)
+        # 1. Priorizar descarga directa HTTP (sin fragmentos HLS) para máxima velocidad y compatibilidad Web/Android
         for clientes in (["tv_embedded", "web_safari", "default"], ["android_vr", "web"]):
             if info_descargada:
                 break
             opts = {
-                "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best",
                 "quiet": True,
                 "no_warnings": True,
                 "nocheckcertificate": True,
@@ -1883,7 +1889,6 @@ def main(page: ft.Page):
                     info = ydl.extract_info(consulta_real, download=False)
                     if info and "entries" in info:
                         entries = [e for e in (info.get("entries") or []) if e and (e.get("webpage_url") or e.get("url"))]
-                        # Priorizar duración normal de canción (entre 45s y 12 min) si no es DJ set
                         if " min)" not in termino_limpio:
                             normales = [e for e in entries if 45 <= (e.get("duration") or 180) <= 720]
                             if normales:
@@ -1902,6 +1907,8 @@ def main(page: ft.Page):
                             ydl_usado = ydl
             except Exception:
                 continue
+
+      
 
         # 2. Respaldo en SoundCloud verificando que coincida el título/artista
         if not info_descargada and es_busqueda and termino_limpio:
@@ -2206,18 +2213,26 @@ def main(page: ft.Page):
 
             else:
                 cambiando_pista = True
-                ignorar_estados_hasta = time.monotonic() + 1.2
-                audio_player.src = stream_url
-                audio_player.update()
-                await asyncio.sleep(0.1)
-                await audio_player.play()
-                esta_reproduciendo = True
-                btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
-                btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
-                page.update()
-                await asyncio.sleep(0.25)
-                cambiando_pista = False
-                ignorar_estados_hasta = time.monotonic() + 0.5
+                ignorar_estados_hasta = time.monotonic() + 2.5
+                try:
+                    audio_player.src = stream_url
+                    audio_player.update()
+                    await asyncio.sleep(0.15)
+                    if mi_token_rep != token_reproduccion:
+                        return
+                    await audio_player.play()
+                    if pitch_porcentaje != 0.0:
+                        await _aplicar_pitch_al_motor()
+                    esta_reproduciendo = True
+                    btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                    btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                    page.update()
+                finally:
+                    await asyncio.sleep(0.35)
+                    if mi_token_rep == token_reproduccion:
+                        cambiando_pista = False
+                        ignorar_estados_hasta = time.monotonic() + 1.0
+
 
 
             registrar_en_historial(titulo_final, "stream", video_url)
@@ -7441,6 +7456,7 @@ def main(page: ft.Page):
         
         actualizar_lista_historial_ui() 
         generar_sugerencias_historial()
+        page.run_task(_precalentar_para_ti_bg)
         permisos_solicitados = [
             fph.Permission.AUDIO,
             fph.Permission.MANAGE_EXTERNAL_STORAGE,
@@ -7541,6 +7557,19 @@ def main(page: ft.Page):
                     await video_player.seek(destino)
                 else:
                     await audio_player.seek(destino)
+
+
+    async def _precalentar_para_ti_bg():
+        await asyncio.sleep(1.5)
+        try:
+            await asyncio.to_thread(_obtener_top_spotify_es)
+            artistas_top = _extraer_artistas_favoritos()
+            if len(artistas_top) >= 2:
+                await asyncio.to_thread(_obtener_canciones_sueltas_spotify, list(artistas_top[:3]))
+            for art in artistas_top[:3]:
+                await asyncio.to_thread(_obtener_canciones_sueltas_spotify, [art])
+        except Exception:
+            pass
 
 
 
