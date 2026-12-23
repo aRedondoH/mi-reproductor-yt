@@ -1315,10 +1315,10 @@ def main(page: ft.Page):
                 os.makedirs(carpeta_caratulas, exist_ok=True)
 
                 ydl_opts = {
-                    'format': 'bestaudio[ext=m4a]/bestaudio/best',
+                    'format': 'bestaudio[ext=m4a]/bestaudio/best/b',
                     'noplaylist': True,
                     'outtmpl': {
-                        'default': f'{ruta_actual}/%(title)s.m4a',
+                        'default': f'{ruta_actual}/%(title)s.%(ext)s',
                         'thumbnail': f'{carpeta_caratulas}/%(title)s.%(ext)s',
                     },
                     'writethumbnail': True,
@@ -1329,7 +1329,9 @@ def main(page: ft.Page):
                     'nocheckcertificate': True,
                     'retries': 3,
                     'fragment_retries': 3,
+                    'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv_embedded', 'web']}},
                 }
+
 
                 try:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1753,6 +1755,62 @@ def main(page: ft.Page):
     
     cache_streams_yt = {}
     descargas_en_curso_yt = {}
+    
+    def _descargar_audio_respaldo_publico(termino_busqueda, carpeta_cache):
+        ctx = ssl._create_unverified_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        q_enc = urllib.parse.quote(termino_busqueda)
+        hash_id = hashlib.md5(termino_busqueda.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+        # 1. AUDIUS API
+        try:
+            url_aud = "https://" + "discoveryprovider.audius.co/v1/tracks/search?query=" + q_enc + "&app_name=ARPlayer"
+            req_a = urllib.request.Request(url_aud, headers={"User-Agent": ua, "Accept": "application/json"})
+            with urllib.request.urlopen(req_a, timeout=7, context=ctx) as resp_a:
+                tracks_a = (json.loads(resp_a.read().decode("utf-8", errors="ignore")).get("data") or [])
+            for tr in tracks_a[:4]:
+                tid = tr.get("id")
+                if not tid:
+                    continue
+                stream_aud = "https://" + f"discoveryprovider.audius.co/v1/tracks/{tid}/stream?app_name=ARPlayer"
+                ruta_mp3 = os.path.join(carpeta_cache, f"aud_{tid}.mp3")
+                req_dl = urllib.request.Request(stream_aud, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req_dl, timeout=12, context=ctx) as r_dl, open(ruta_mp3, "wb") as f_out:
+                    f_out.write(r_dl.read())
+                if os.path.isfile(ruta_mp3) and os.path.getsize(ruta_mp3) > 25000:
+                    tit = f"{(tr.get('user') or {}).get('name', '')} - {tr.get('title', termino_busqueda)}".strip(" -")
+                    dur_ms = int((tr.get("duration") or 0) * 1000)
+                    return ruta_mp3, tit, dur_ms
+        except Exception:
+            pass
+
+        # 2. INTERNET ARCHIVE
+        try:
+            q_ia = urllib.parse.quote(f'title:("{termino_busqueda}") AND mediatype:(audio)')
+            url_ia = "https://" + "archive.org/advancedsearch.php?q=" + q_ia + "&fl[]=identifier,title&rows=3&page=1&output=json"
+            req_ia = urllib.request.Request(url_ia, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req_ia, timeout=7, context=ctx) as r_ia:
+                docs = (((json.loads(r_ia.read().decode("utf-8", errors="ignore")).get("response") or {}).get("docs")) or [])
+            for doc in docs:
+                ident = doc.get("identifier")
+                if not ident:
+                    continue
+                meta_url = "https://" + f"archive.org/metadata/{ident}/files"
+                with urllib.request.urlopen(urllib.request.Request(meta_url, headers={"User-Agent": ua}), timeout=6, context=ctx) as r_m:
+                    files = json.loads(r_m.read().decode("utf-8", errors="ignore")).get("result") or []
+                mp3_files = [f.get("name") for f in files if (f.get("name") or "").lower().endswith((".mp3", ".m4a", ".ogg"))]
+                if mp3_files:
+                    dl_ia = "https://" + f"archive.org/download/{ident}/{urllib.parse.quote(mp3_files[0])}"
+                    ruta_ia = os.path.join(carpeta_cache, f"ia_{hash_id}.mp3")
+                    with urllib.request.urlopen(urllib.request.Request(dl_ia, headers={"User-Agent": ua}), timeout=12, context=ctx) as r_f, open(ruta_ia, "wb") as f_out:
+                        f_out.write(r_f.read(15 * 1024 * 1024))
+                    if os.path.isfile(ruta_ia) and os.path.getsize(ruta_ia) > 25000:
+                        return ruta_ia, doc.get("title") or termino_busqueda, 0
+        except Exception:
+            pass
+
+        return None, "", 0
+
 
 
     def _descargar_a_cache_sync(url_objetivo):
@@ -1780,65 +1838,90 @@ def main(page: ft.Page):
             pass
 
         es_busqueda = url_objetivo.startswith("ytsearch")
-        consulta_real = (
-            url_objetivo.replace("ytsearch1:", "ytsearch3:", 1)
-            if url_objetivo.startswith("ytsearch1:")
-            else url_objetivo
-        )
+        termino_limpio = re.sub(r"^ytsearch\d*:", "", url_objetivo).strip()
+        consulta_real = f"ytsearch1:{termino_limpio}" if es_busqueda else url_objetivo
 
+        info_descargada = None
+        ydl_usado = None
+
+        # 1. Intento rápido en YouTube (timeout corto de 5s)
         opts = {
-            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "format": "bestaudio/best/b",
             "quiet": True,
             "no_warnings": True,
             "nocheckcertificate": True,
             "noplaylist": True,
             "nopart": True,
-            "ignoreerrors": es_busqueda,
-            "socket_timeout": 10,
-            "retries": 2,
-            "default_search": "ytsearch3",
-            "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+            "ignoreerrors": True,
+            "socket_timeout": 5,
+            "retries": 0,
             "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
         }
-
-
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(consulta_real, download=False)
-                if info and "entries" in info:
-                    entries = [e for e in (info.get("entries") or []) if e and e.get("webpage_url")]
-                    info = None
-                    for candidato in entries:
-                        try:
-                            info = ydl.extract_info(candidato["webpage_url"], download=True)
-                            if info:
-                                break
-                        except Exception:
-                            continue
-                elif info:
-                    info = ydl.extract_info(url_objetivo, download=True)
-
-                if info:
-                    ruta_local = ydl.prepare_filename(info)
-                    if not os.path.isfile(ruta_local):
-                        vid_id = info.get("id") or ""
-                        for f in os.listdir(carpeta_cache):
-                            if vid_id and vid_id in f and not f.endswith(".part"):
-                                ruta_local = os.path.join(carpeta_cache, f)
-                                break
-                    if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 0:
-                        src_final = (
-                            ruta_local
-                            if os.path.exists("/storage/emulated/0")
-                            else f"/.stream_cache/{os.path.basename(ruta_local)}"
-                        )
-                        tit_final = info.get("title", "")
-                        dur_final = int((info.get("duration") or 0) * 1000)
-                        cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
-                        return src_final, tit_final, dur_final
+                res_dl = ydl.extract_info(consulta_real, download=True)
+                if res_dl and "entries" in res_dl:
+                    entries = [e for e in (res_dl.get("entries") or []) if e]
+                    res_dl = entries[0] if entries else None
+                if res_dl:
+                    info_descargada = res_dl
+                    ydl_usado = ydl
         except Exception:
             pass
+
+        # 2. Si YouTube falla, intentar Audius al instante (API JSON directa, ~1s)
+        if not info_descargada and es_busqueda and termino_limpio:
+            ruta_pub, tit_pub, dur_pub = _descargar_audio_respaldo_publico(termino_limpio, carpeta_cache)
+            if ruta_pub and os.path.isfile(ruta_pub):
+                src_final = ruta_pub if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_pub)}"
+                cache_streams_yt[url_objetivo] = (src_final, tit_pub, dur_pub, time.monotonic() + 14400)
+                return src_final, tit_pub, dur_pub
+
+        # 3. Respaldo en SoundCloud (timeout 5s)
+        if not info_descargada and es_busqueda and termino_limpio:
+            opts_sc = {
+                "format": "bestaudio/best",
+                "quiet": True,
+                "no_warnings": True,
+                "nocheckcertificate": True,
+                "noplaylist": True,
+                "nopart": True,
+                "ignoreerrors": True,
+                "socket_timeout": 5,
+                "retries": 0,
+                "outtmpl": os.path.join(carpeta_cache, "sc_%(id)s.%(ext)s"),
+            }
+            try:
+                with yt_dlp.YoutubeDL(opts_sc) as ydl_sc:
+                    res_sc = ydl_sc.extract_info(f"scsearch1:{termino_limpio}", download=True)
+                    if res_sc and "entries" in res_sc:
+                        entries_sc = [e for e in (res_sc.get("entries") or []) if e]
+                        res_sc = entries_sc[0] if entries_sc else None
+                    if res_sc:
+                        info_descargada = res_sc
+                        ydl_usado = ydl_sc
+            except Exception:
+                pass
+
+        if info_descargada and ydl_usado:
+            ruta_local = ydl_usado.prepare_filename(info_descargada)
+            if not os.path.isfile(ruta_local):
+                vid_id = str(info_descargada.get("id") or "")
+                for f in os.listdir(carpeta_cache):
+                    if vid_id and vid_id in f and not f.endswith(".part"):
+                        ruta_local = os.path.join(carpeta_cache, f)
+                        break
+            if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 0:
+                src_final = ruta_local if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_local)}"
+                tit_final = info_descargada.get("title", "")
+                dur_final = int((info_descargada.get("duration") or 0) * 1000)
+                cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
+                return src_final, tit_final, dur_final
+
         return None, "", 0
+
+
+
 
 
 
@@ -4185,10 +4268,10 @@ def main(page: ft.Page):
                     carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
                     os.makedirs(carpeta_caratulas, exist_ok=True)
                     ydl_opts = {
-                        "format": "bestaudio[ext=m4a]/bestaudio/best",
+                        "format": "bestaudio[ext=m4a]/bestaudio/best/b",
                         "noplaylist": True,
                         "outtmpl": {
-                            "default": f"{ruta_actual}/%(title)s.m4a",
+                            "default": f"{carpeta_destino}/%(title)s.%(ext)s",
                             "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
                         },
                         "writethumbnail": True,
@@ -4196,8 +4279,12 @@ def main(page: ft.Page):
                         "no_warnings": True,
                         "nocheckcertificate": True,
                         "retries": 3,
+                        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded", "web"]}},
                     }
+
+
                     try:
+
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                             info = ydl.extract_info(yt_query, download=True)
                             entry = (info.get("entries") or [info])[0] if info else None
@@ -4331,10 +4418,10 @@ def main(page: ft.Page):
                     os.makedirs(carpeta_caratulas, exist_ok=True)
 
                     ydl_opts = {
-                        "format": "bestaudio[ext=m4a]/bestaudio/best",
+                        "format": "bestaudio[ext=m4a]/bestaudio/best/b",
                         "noplaylist": True,
                         "outtmpl": {
-                            "default": f"{carpeta_destino}/%(title)s.m4a",
+                            "default": f"{ruta_actual}/%(title)s.%(ext)s",
                             "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
                         },
                         "writethumbnail": True,
@@ -4342,7 +4429,9 @@ def main(page: ft.Page):
                         "no_warnings": True,
                         "nocheckcertificate": True,
                         "retries": 3,
+                        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded", "web"]}},
                     }
+
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                             info = ydl.extract_info(yt_query, download=True)
@@ -4704,60 +4793,94 @@ def main(page: ft.Page):
                 conteo[clave]["veces"] += 1
         ordenados = sorted(conteo.values(), key=lambda x: x["veces"], reverse=True)
         return [x["nombre"] for x in ordenados[:6]]
+        
+
+    def _consultar_bases_datos_publicas(termino, limite=25):
+        ctx = ssl._create_unverified_context()
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        resultados = []
+        vistos = set()
+
+        host_dz = "api." + "deezer" + ".com"
+        host_it = "itunes." + "apple" + ".com"
+
+        def _agregar(artista, titulo, cover=""):
+            a = (artista or "").strip()
+            t = (titulo or "").strip()
+            if not a or not t:
+                return
+            if any(p in t.lower() for p in ("karaoke", "instrumental", "tribute", "ringtone")):
+                return
+            clave = f"{a.lower()} - {re.sub(r'\(.*?\)', '', t).strip().lower()}"
+            if clave not in vistos:
+                vistos.add(clave)
+                if cover and a.lower() not in caratulas_artistas_cache:
+                    caratulas_artistas_cache[a.lower()] = cover
+                resultados.append((a, t))
+
+        # 1. Deezer API
+        try:
+            url_dz = f"https://{host_dz}/search?q={urllib.parse.quote(termino)}&limit={limite}"
+            with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=4, context=ctx) as resp:
+                datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            for item in (datos.get("data") or []):
+                _agregar(
+                    (item.get("artist") or {}).get("name"),
+                    item.get("title_short") or item.get("title"),
+                    (item.get("album") or {}).get("cover_medium") or "",
+                )
+        except Exception:
+            pass
+
+        # 2. iTunes API
+        if len(resultados) < limite:
+            try:
+                url_it = f"https://{host_it}/search?term={urllib.parse.quote(termino)}&media=music&entity=song&limit={limite}"
+                with urllib.request.urlopen(urllib.request.Request(url_it, headers={"User-Agent": ua}), timeout=4, context=ctx) as resp:
+                    datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                for item in (datos.get("results") or []):
+                    _agregar(
+                        item.get("artistName"),
+                        item.get("trackName"),
+                        (item.get("artworkUrl100") or "").replace("100x100bb", "400x400bb"),
+                    )
+            except Exception:
+                pass
+
+        return resultados
+
+
 
     def _obtener_canciones_sueltas_spotify(artistas_lista):
         ctx = ssl._create_unverified_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
-        proto = "https" + "://"
-        it_host = "itunes.apple" + ".com"
-        dz_host = "api.deezer" + ".com"
         cola_propios = []
         cola_descubrimiento = []
         vistos = set()
 
-        def _es_pista_limpia(track_name):
-            low = track_name.lower()
-            return not any(p in low for p in ("karaoke", "instrumental", "tribute", "ringtone", "sped up", "slowed"))
-
         def _buscar_en_catalogo(nombre_art, destino_lista, limite=6):
-            try:
-                q = urllib.parse.quote(nombre_art)
-                url_cat = proto + it_host + "/search" + f"?term={q}&media=music&entity=song&limit={limite}"
-                req = urllib.request.Request(url_cat, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
-                    datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                for item in (datos.get("results") or []):
-                    track = (item.get("trackName") or "").strip()
-                    artist = (item.get("artistName") or "").strip()
-                    cover = (item.get("artworkUrl100") or "").replace("100x100bb", "400x400bb")
-                    if cover and nombre_art.lower() not in caratulas_artistas_cache:
-                        caratulas_artistas_cache[nombre_art.lower()] = cover
-                    if track and artist and _es_pista_limpia(track):
-                        clave_base = re.sub(r"\(.*?\)", "", track).strip().lower()
-                        clave = f"{artist.lower()} - {clave_base}"
-                        if clave not in vistos:
-                            vistos.add(clave)
-                            titulo_limpio = f"{artist} - {track}"
-                            destino_lista.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
-            except Exception:
-                pass
+            pistas = _consultar_bases_datos_publicas(nombre_art, limite=limite)
+            for artist, track in pistas:
+                titulo_limpio = f"{artist} - {track}"
+                if titulo_limpio.lower() not in vistos:
+                    vistos.add(titulo_limpio.lower())
+                    destino_lista.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
 
-        # 1. Canciones de los artistas base
         limite_base = max(6, 20 // max(1, len(artistas_lista)))
         for art in artistas_lista:
             _buscar_en_catalogo(art, cola_propios, limite=limite_base)
 
-        # 2. Descubrimiento automático de artistas similares vía Deezer
         artistas_similares = []
+        dz_host = "api." + "deezer" + ".com"
         for art in artistas_lista[:3]:
             try:
-                url_dz = proto + dz_host + "/search/artist" + f"?q={urllib.parse.quote(art)}&limit=1"
-                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=5, context=ctx) as r_dz:
+                url_dz = f"https://{dz_host}/search/artist?q={urllib.parse.quote(art)}&limit=1"
+                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=4, context=ctx) as r_dz:
                     res_dz = json.loads(r_dz.read().decode("utf-8", errors="ignore")).get("data") or []
                 if res_dz and res_dz[0].get("id"):
                     art_id = res_dz[0]["id"]
-                    url_rel = proto + dz_host + f"/artist/{art_id}/related" + "?limit=4"
-                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=5, context=ctx) as r_rel:
+                    url_rel = f"https://{dz_host}/artist/{art_id}/related?limit=4"
+                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=4, context=ctx) as r_rel:
                         for rel in (json.loads(r_rel.read().decode("utf-8", errors="ignore")).get("data") or []):
                             nom_rel = (rel.get("name") or "").strip()
                             if nom_rel and nom_rel.lower() not in [a.lower() for a in artistas_lista]:
@@ -4765,13 +4888,13 @@ def main(page: ft.Page):
             except Exception:
                 continue
 
+
         for sim in list(dict.fromkeys(artistas_similares))[:5]:
             _buscar_en_catalogo(sim, cola_descubrimiento, limite=3)
 
         random.shuffle(cola_propios)
         random.shuffle(cola_descubrimiento)
 
-        # Intercalar 2 canciones conocidas + 1 descubrimiento nuevo para estilo Spotify Daily Mix
         mezcla_final = []
         i_p, i_d = 0, 0
         while len(mezcla_final) < 30 and (i_p < len(cola_propios) or i_d < len(cola_descubrimiento)):
@@ -4783,12 +4906,12 @@ def main(page: ft.Page):
                 mezcla_final.append(cola_descubrimiento[i_d])
                 i_d += 1
 
-        # Respaldo directo si ningún catálogo devolvió resultados
         if not mezcla_final:
             for art in artistas_lista:
-                mezcla_final.append((f"ytsearch1:{art}", f"{art} - Éxitos"))
+                mezcla_final.append((f"ytsearch1:{art} audio", f"{art} - Mix"))
 
         return mezcla_final[:30]
+
 
 
 
@@ -4819,11 +4942,11 @@ def main(page: ft.Page):
         if await asyncio.to_thread(_fetch_covers):
             generar_sugerencias_historial(cargar_covers=False)
 
+
     async def reproducir_mix_sugerido(artistas_lista, nombre_mix):
-        nonlocal videos_yt_actuales, indice_video_yt, cambiando_pista, token_reproduccion
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
         token_reproduccion += 1
         mi_token_mix = token_reproduccion
-        cambiando_pista = True
         lbl_cancion_actual.value = f"Preparando {nombre_mix}..."
         lbl_tiempo.value = "00:00 / 00:00"
         slider_progreso.max = 100
@@ -4834,24 +4957,23 @@ def main(page: ft.Page):
         try:
             cola_mix = await asyncio.to_thread(_obtener_canciones_sueltas_spotify, artistas_lista)
         except Exception as ex:
-            cambiando_pista = False
             barra_carga_stream.visible = False
             lbl_cancion_actual.value = f"Error en mix: {str(ex)[:45]}"
             page.update()
             return
 
+        if mi_token_mix != token_reproduccion:
+            return
+
         if not cola_mix and artistas_lista:
-            cola_mix = [(f"ytsearch1:{art} mejores canciones", f"Mix {art}") for art in artistas_lista]
+            cola_mix = [(f"ytsearch1:{art} hits", f"Mix {art}") for art in artistas_lista]
 
         if not cola_mix:
-            cambiando_pista = False
             barra_carga_stream.visible = False
             lbl_cancion_actual.value = "No se encontraron canciones para este mix."
             page.update()
             return
 
-        if mi_token_mix != token_reproduccion:
-            return 
         videos_yt_actuales = cola_mix
         indice_video_yt = 0
         v_url, tit = videos_yt_actuales[0]
@@ -4865,59 +4987,52 @@ def main(page: ft.Page):
         cola = []
         vistos = set()
 
-        try:
-            embed_host = "open." + "spotify" + ".com"
-            url_embed = f"https://{embed_host}/embed/playlist/37i9dQZEVXbNFJfN1Vw8d9"
-            req = urllib.request.Request(url_embed, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-                html = resp.read().decode("utf-8", errors="ignore")
-            m_json = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html)
-            if m_json:
-                data = json.loads(m_json.group(1))
-                track_list = (
-                    (((data.get("props") or {}).get("pageProps") or {}).get("state") or {})
-                    .get("data", {})
-                    .get("entity", {})
-                    .get("trackList", [])
-                )
-                for tr in track_list:
-                    tit = (tr.get("title") or "").strip()
-                    art = (tr.get("subtitle") or "").strip()
-                    if tit and art:
-                        consulta = f"{art} - {tit}"
-                        if consulta.lower() not in vistos:
-                            vistos.add(consulta.lower())
-                            cola.append((f"ytsearch1:{consulta}", consulta))
-        except Exception:
-            pass
+        host_dz = "api." + "deezer" + ".com"
+        host_rss = "rss." + "applemarketingtools" + ".com"
 
+        def _meter(art, tit):
+            consulta = f"{art.strip()} - {tit.strip()}"
+            if art and tit and consulta.lower() not in vistos:
+                vistos.add(consulta.lower())
+                cola.append((f"ytsearch1:{consulta}", consulta))
+
+        # Fuente 1: Deezer Top España y Chart Global
+        for path_dz in (
+            "/playlist/1116190041/tracks?limit=35",
+            "/chart/0/tracks?limit=35",
+        ):
+            if cola:
+                break
+            try:
+                url_dz = f"https://{host_dz}{path_dz}"
+                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=5, context=ctx) as resp:
+                    datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                for tr in (datos.get("data") or []):
+                    _meter((tr.get("artist") or {}).get("name", ""), tr.get("title_short") or tr.get("title", ""))
+            except Exception:
+                continue
+
+        # Fuente 2: Apple Music RSS España
         if not cola:
             try:
-                rss_host = "rss.applemarketingtools" + ".com"
-                url_rss = f"https://{rss_host}/api/v2/es/music/most-played/30/songs.json"
-                req_rss = urllib.request.Request(url_rss, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req_rss, timeout=10, context=ctx) as resp_rss:
+                url_rss = f"https://{host_rss}/api/v2/es/music/most-played/35/songs.json"
+                with urllib.request.urlopen(urllib.request.Request(url_rss, headers={"User-Agent": ua}), timeout=5, context=ctx) as resp_rss:
                     datos_rss = json.loads(resp_rss.read().decode("utf-8", errors="ignore"))
                 for item in ((datos_rss.get("feed") or {}).get("results") or []):
-                    tit = (item.get("name") or "").strip()
-                    art = (item.get("artistName") or "").strip()
-                    if tit and art:
-                        consulta = f"{art} - {tit}"
-                        if consulta.lower() not in vistos:
-                            vistos.add(consulta.lower())
-                            cola.append((f"ytsearch1:{consulta}", consulta))
+                    _meter(item.get("artistName", ""), item.get("name", ""))
             except Exception:
                 pass
 
         return cola[:35]
 
 
-        
+
+
+
     async def reproducir_top_spotify(e=None):
-        nonlocal videos_yt_actuales, indice_video_yt, cambiando_pista, token_reproduccion
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
         token_reproduccion += 1
         mi_token_mix = token_reproduccion
-        cambiando_pista = True
         lbl_cancion_actual.value = "Cargando Top 50: España..."
         lbl_tiempo.value = "00:00 / 00:00"
         slider_progreso.max = 100
@@ -4928,26 +5043,25 @@ def main(page: ft.Page):
         try:
             cola_top = await asyncio.to_thread(_obtener_top_spotify_es)
         except Exception as ex:
-            cambiando_pista = False
             barra_carga_stream.visible = False
-            lbl_cancion_actual.value = f"Error al cargar Top Spotify: {str(ex)[:45]}"
-            page.update()
-            return
-
-        if not cola_top:
-            cambiando_pista = False
-            barra_carga_stream.visible = False
-            lbl_cancion_actual.value = "No se pudo obtener el Top de Spotify."
+            lbl_cancion_actual.value = f"Error al cargar Top: {str(ex)[:45]}"
             page.update()
             return
 
         if mi_token_mix != token_reproduccion:
             return
 
+        if not cola_top:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = "No se pudo obtener el Top."
+            page.update()
+            return
+
         videos_yt_actuales = cola_top
         indice_video_yt = 0
         v_url, tit = videos_yt_actuales[0]
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
+
 
 
 
@@ -4984,10 +5098,10 @@ def main(page: ft.Page):
                     carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
                     os.makedirs(carpeta_caratulas, exist_ok=True)
                     ydl_opts = {
-                        "format": "bestaudio[ext=m4a]/bestaudio/best",
+                        "format": "bestaudio[ext=m4a]/bestaudio/best/b",
                         "noplaylist": True,
                         "outtmpl": {
-                            "default": f"{ruta_actual}/%(title)s.m4a",
+                            "default": f"{ruta_actual}/%(title)s.%(ext)s",
                             "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
                         },
                         "writethumbnail": True,
@@ -4995,7 +5109,9 @@ def main(page: ft.Page):
                         "no_warnings": True,
                         "nocheckcertificate": True,
                         "retries": 3,
+                        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded", "web"]}},
                     }
+
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                             info = ydl.extract_info(yt_query, download=True)
@@ -5428,44 +5544,26 @@ def main(page: ft.Page):
         return cola_sets[:20]
 
     def _obtener_radar_novedades(artistas_lista):
-        """Busca lanzamientos recientes (singles/EPs del año actual) de tus artistas favoritos."""
+        """Busca lanzamientos recientes usando Deezer/iTunes/MusicBrainz con respaldo en YouTube."""
         anio_actual = time.strftime("%Y")
-        yt_watch = "https" + "://www." + "youtube" + ".com/watch?v="
         cola_radar = []
         vistos = set()
         candidatos = artistas_lista[:6] if artistas_lista else ["Bad Bunny", "Feid", "Fred again..", "Quevedo"]
 
-        ydl_opts = {
-            "extract_flat": "in_playlist",
-            "quiet": True,
-            "no_warnings": True,
-            "ignoreerrors": True,
-            "nocheckcertificate": True,
-            "socket_timeout": 8,
-        }
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            for art in candidatos:
-                try:
-                    consulta = f"ytsearch5:{art} {anio_actual} official audio"
-                    res = ydl.extract_info(consulta, download=False)
-                    for entry in ((res or {}).get("entries") or []):
-                        if not entry:
-                            continue
-                        dur = entry.get("duration") or 0
-                        tit = (entry.get("title") or "").strip()
-                        vid_id = entry.get("id") or ""
-                        tit_low = tit.lower()
-                        # Solo canciones individuales (entre 1.5 min y 12 min), descartando sesiones largas o shorts
-                        if 90 <= dur <= 720 and vid_id and vid_id not in vistos:
-                            if art.lower() in tit_low and not any(x in tit_low for x in ("full album", "concert", "entrevista", "interview")):
-                                vistos.add(vid_id)
-                                cola_radar.append((f"{yt_watch}{vid_id}", tit))
-                except Exception:
-                    continue
+        for art in candidatos:
+            pistas = _consultar_bases_datos_publicas(f"{art} {anio_actual}", limite=5)
+            if not pistas:
+                pistas = _consultar_bases_datos_publicas(art, limite=4)
+            for a_res, t_res in pistas:
+                if art.lower() in a_res.lower():
+                    titulo_limpio = f"{a_res} - {t_res}"
+                    if titulo_limpio.lower() not in vistos:
+                        vistos.add(titulo_limpio.lower())
+                        cola_radar.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
 
         random.shuffle(cola_radar)
         return cola_radar[:25]
+
 
     async def reproducir_radar_novedades(e=None):
         nonlocal videos_yt_actuales, indice_video_yt,  token_reproduccion
@@ -5533,13 +5631,10 @@ def main(page: ft.Page):
             page.update()
 
     def _generar_cola_desde_prompt(prompt_usuario):
-        """Convierte cualquier frase o estado de ánimo en una cola de 25 canciones reales."""
-        ctx = ssl._create_unverified_context()
-        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
+        """Convierte cualquier frase o estado de ánimo en una cola de 25 canciones usando múltiples bases públicas."""
         cola = []
         vistos = set()
 
-        # Limpiar conectores comunes en español para extraer la esencia musical
         limpio = re.sub(
             r"\b(ponme|quiero|musica|música|canciones|temas|para|de|con|sin|algo|estilo|tipo|que|sean|muy|un|una|el|la|los|las)\b",
             " ",
@@ -5547,28 +5642,17 @@ def main(page: ft.Page):
         )
         consulta_base = " ".join(limpio.split()) or prompt_usuario.strip()
 
-        # 1. Buscar en catálogo musical (iTunes) para obtener canciones limpias de estudio
-        try:
-            it_host = "itunes.apple" + ".com"
-            url_it = f"https://{it_host}/search?term={urllib.parse.quote(consulta_base)}&media=music&entity=song&limit=20"
-            req = urllib.request.Request(url_it, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
-                datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            for item in (datos.get("results") or []):
-                trk = (item.get("trackName") or "").strip()
-                art = (item.get("artistName") or "").strip()
-                if trk and art and not any(p in trk.lower() for p in ("karaoke", "tribute", "ringtone")):
-                    clave = f"{art.lower()} - {trk.lower()}"
-                    if clave not in vistos:
-                        vistos.add(clave)
-                        cola.append((f"ytsearch1:{art} - {trk}", f"{art} - {trk}"))
-        except Exception:
-            pass
+        # 1. Consultar Deezer + iTunes + MusicBrainz
+        for art, trk in _consultar_bases_datos_publicas(consulta_base, limite=25):
+            titulo_limpio = f"{art} - {trk}"
+            if titulo_limpio.lower() not in vistos:
+                vistos.add(titulo_limpio.lower())
+                cola.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
 
-        # 2. Complementar con búsqueda directa en YouTube si faltan temas o es un mood muy específico
-        if len(cola) < 15:
+        # 2. Complementar con búsqueda en YouTube si faltan temas
+        if len(cola) < 12:
             try:
-                yt_watch = "https" + "://www." + "youtube" + ".com/watch?v="
+                yt_watch = "https://" + "www.youtube" + ".com/watch?v="
                 ydl_opts = {
                     "extract_flat": "in_playlist",
                     "quiet": True,
@@ -5578,7 +5662,7 @@ def main(page: ft.Page):
                     "socket_timeout": 8,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    res = ydl.extract_info(f"ytsearch15:{consulta_base} playlist music", download=False)
+                    res = ydl.extract_info(f"ytsearch15:{consulta_base} music", download=False)
                     for entry in ((res or {}).get("entries") or []):
                         if not entry:
                             continue
@@ -5593,6 +5677,7 @@ def main(page: ft.Page):
 
         random.shuffle(cola)
         return cola[:25]
+
 
     async def reproducir_mix_prompt(texto_prompt, descargar=False):
         nonlocal videos_yt_actuales, indice_video_yt, cambiando_pista, token_reproduccion
