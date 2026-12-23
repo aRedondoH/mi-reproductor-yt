@@ -328,7 +328,11 @@ def main(page: ft.Page):
         nonlocal ultimo_guardado_pos, ignorar_estados_hasta
 
         if lbl_tiempo.value == "EN DIRECTO":
+            if panel_lyrics_abierto and lineas_lrc_actuales and inicio_lyrics_radio_ms > 0:
+                pos_estimada_ms = int((time.monotonic() * 1000.0) - inicio_lyrics_radio_ms)
+                actualizar_resaltado_lyrics(pos_estimada_ms)
             return
+
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
         pos_ms = max(0, pos_ms)
         if not arrastrando_slider and slider_progreso.max > 1000:
@@ -577,8 +581,8 @@ def main(page: ft.Page):
 
                     await video_player.jump_to(indice_actual)
                     await video_player.play()
-                    if pitch_porcentaje != 0.0:
-                        _aplicar_pitch_al_motor()
+                    if pitch_porcentaje != 0.0: 
+                        await _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
                     btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
@@ -587,8 +591,8 @@ def main(page: ft.Page):
                     audio_player.update()
                     await asyncio.sleep(0.05)
                     await asyncio.wait_for(audio_player.play(), timeout=5.0)
-                    if pitch_porcentaje != 0.0:
-                        _aplicar_pitch_al_motor()
+                    if pitch_porcentaje != 0.0: 
+                        await _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
                     btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                     btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
@@ -740,6 +744,8 @@ def main(page: ft.Page):
     lineas_lrc_actuales = []   # Lista de tuplas (ms, texto)
     indice_linea_lrc = -1
     panel_lyrics_abierto = False
+    inicio_lyrics_radio_ms = 0.0
+
 
     def obtener_ruta_lyrics(nombre_archivo):
         base = os.path.splitext(nombre_archivo)[0]
@@ -1565,6 +1571,9 @@ def main(page: ft.Page):
     async def on_video_position_change(e):
         nonlocal ultimo_guardado_pos, indice_actual, indice_video_yt, url_stream_actual, ignorar_estados_hasta
         if lbl_tiempo.value == "EN DIRECTO":
+            if panel_lyrics_abierto and lineas_lrc_actuales and inicio_lyrics_radio_ms > 0:
+                pos_estimada_ms = int((time.monotonic() * 1000.0) - inicio_lyrics_radio_ms)
+                actualizar_resaltado_lyrics(pos_estimada_ms)
             return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         pos_ms = max(0, pos_ms)
@@ -2178,8 +2187,8 @@ def main(page: ft.Page):
                             await video_player.jump_to(0)
                             await video_player.play()
 
-                        if pitch_porcentaje != 0.0:
-                            _aplicar_pitch_al_motor()
+                        if pitch_porcentaje != 0.0: 
+                            await _aplicar_pitch_al_motor()
                         esta_reproduciendo = True
                         btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
                         btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
@@ -3094,9 +3103,13 @@ def main(page: ft.Page):
                 lbl_titulo_coche.value = texto_completo
                 if not radio_grabando:
                     lbl_estado_radio.value = f"🎵 En directo: {titulo_cancion}"
+                if panel_lyrics_abierto:
+                    cargar_lyrics_cancion_actual(titulo_custom=titulo_cancion)
                 page.run_task(actualizar_notificacion_bloqueo, titulo_custom=texto_completo)
 
             ui_sync(_actualizar_ui)
+
+
 
         def _guardar_chunk_si_graba(datos_audio):
             if radio_grabando and radio_archivo_grabacion and datos_audio:
@@ -3725,6 +3738,10 @@ def main(page: ft.Page):
             return
 
         lbl_estado_radio.value = f"🎵 {cancion}"
+        lbl_cancion_actual.value = f"📻 {radio_actual_nombre}: {cancion}"
+        if panel_lyrics_abierto:
+            cargar_lyrics_cancion_actual(titulo_custom=cancion)
+
         txt_titulo_detectado = ft.TextField(
             value=cancion,
             label="Canción identificada",
@@ -3734,6 +3751,19 @@ def main(page: ft.Page):
         def _cerrar_dlg(dlg):
             dlg.open = False
             page.update()
+
+        def _accion_ver_lyrics(ev):
+            nonlocal panel_lyrics_abierto
+            q = txt_titulo_detectado.value.strip()
+            _cerrar_dlg(dlg_detectada)
+            if q:
+                panel_lyrics_abierto = True
+                panel_lyrics.visible = True
+                btn_ver_lyrics.icon = ft.Icons.LYRICS
+                btn_ver_lyrics.icon_color = ft.Colors.AMBER_300
+                cargar_lyrics_cancion_actual(titulo_custom=q)
+
+
 
         def _accion_descargar(ev):
             q = txt_titulo_detectado.value.strip()
@@ -3760,7 +3790,8 @@ def main(page: ft.Page):
                 ],
             ),
             actions=[
-                ft.TextButton("Cancelar", on_click=lambda _: _cerrar_dlg(dlg_detectada)),
+                ft.TextButton("Cerrar", on_click=lambda _: _cerrar_dlg(dlg_detectada)),
+                ft.TextButton("Letra", on_click=_accion_ver_lyrics),
                 ft.TextButton("Buscar en YT", on_click=_accion_buscar),
                 ft.Button("Descargar (.m4a)", icon=ft.Icons.DOWNLOAD, on_click=_accion_descargar),
             ],
@@ -6581,7 +6612,18 @@ def main(page: ft.Page):
 
             page.run_task(_centrar_linea, nuevo_idx)
 
+    def _sincronizar_linea_radio(ms_objetivo):
+        nonlocal inicio_lyrics_radio_ms
+        if lbl_tiempo.value == "EN DIRECTO":
+            inicio_lyrics_radio_ms = (time.monotonic() * 1000.0) - ms_objetivo
+            actualizar_resaltado_lyrics(ms_objetivo)
 
+    async def _reloj_lyrics_radio():
+        while panel_lyrics_abierto and lbl_tiempo.value == "EN DIRECTO":
+            if lineas_lrc_actuales and inicio_lyrics_radio_ms > 0:
+                pos_estimada_ms = int((time.monotonic() * 1000.0) - inicio_lyrics_radio_ms)
+                actualizar_resaltado_lyrics(pos_estimada_ms)
+            await asyncio.sleep(0.25)
 
     def cargar_lyrics_cancion_actual(titulo_custom=None):
         nonlocal lineas_lrc_actuales, indice_linea_lrc
@@ -6626,10 +6668,18 @@ def main(page: ft.Page):
                 return
 
         titulo_buscar = titulo_custom or titulo_stream_actual or lbl_cancion_actual.value
+        es_radio_lyrics = bool(lbl_tiempo.value == "EN DIRECTO" or (titulo_buscar and titulo_buscar.startswith("📻 ")))
+        if titulo_buscar and titulo_buscar.startswith("📻 "):
+            sin_icono = titulo_buscar[2:].strip()
+            titulo_buscar = sin_icono.split(": ", 1)[1].strip() if ": " in sin_icono else ""
+
+
         if not titulo_buscar or titulo_buscar == "Ninguna canción":
-            lista_lyrics_ui.controls.append(ft.Text("Reproduce una canción para ver su letra.", size=12, color=ft.Colors.GREY_400))
+            lista_lyrics_ui.controls.append(ft.Text("Detecta la canción en la radio (Shazam) para ver su letra.", size=12, color=ft.Colors.GREY_400))
             page.update()
             return
+
+
 
         lista_lyrics_ui.controls.append(ft.Text("Buscando letra...", size=12, color=ft.Colors.GREY_400))
         page.update()
@@ -6648,14 +6698,19 @@ def main(page: ft.Page):
                     lista_lyrics_ui.controls.append(ft.Text("No se encontró letra para esta canción.", size=12, color=ft.Colors.GREY_400))
                     return
                 if ext == ".lrc":
-                    nonlocal lineas_lrc_actuales
+                    nonlocal lineas_lrc_actuales, inicio_lyrics_radio_ms
                     lineas_lrc_actuales = parsear_lrc(contenido)
-                    for i, (_, texto) in enumerate(lineas_lrc_actuales):
+                    if es_radio_lyrics:
+                        inicio_lyrics_radio_ms = time.monotonic() * 1000.0
+                        page.run_task(_reloj_lyrics_radio)
+                    for i, (ms_linea, texto) in enumerate(lineas_lrc_actuales):
                         lista_lyrics_ui.controls.append(
                             ft.Container(
                                 key=f"lyr_{i}",
                                 height=34,
                                 alignment=ft.Alignment.CENTER,
+                                ink=True,
+                                on_click=lambda _, ms_t=ms_linea: _sincronizar_linea_radio(ms_t),
                                 content=ft.Text(
                                     texto,
                                     size=13,
@@ -6666,7 +6721,6 @@ def main(page: ft.Page):
                                 ),
                             )
                         )
-
                 else:
                     for linea in contenido.splitlines():
                         if linea.strip():
@@ -6685,6 +6739,9 @@ def main(page: ft.Page):
         btn_ver_lyrics.icon_color = ft.Colors.AMBER_300 if panel_lyrics_abierto else None
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual()
+            if lbl_tiempo.value == "EN DIRECTO":
+                page.run_task(_reloj_lyrics_radio)
+
         page.update()
 
     panel_lyrics = ft.Container(
@@ -7029,28 +7086,29 @@ def main(page: ft.Page):
         color=ft.Colors.AMBER_300,
     )
 
-    def _aplicar_pitch_al_motor():
+    async def _aplicar_pitch_al_motor():
         factor = round(1.0 + (pitch_porcentaje / 100.0), 3)
         try:
             if video_player:
-                video_player.playback_rate = factor
-                if hasattr(video_player, "pitch"):
-                    video_player.pitch = factor
+                if hasattr(video_player, "set_playback_rate"):
+                    await video_player.set_playback_rate(factor)
+                else:
+                    video_player.playback_rate = factor
+                if hasattr(video_player, "set_pitch"):
+                    await video_player.set_pitch(factor)
                 video_player.update()
-            else:
-                audio_player.playback_rate = factor
-                if hasattr(audio_player, "pitch"):
-                    audio_player.pitch = factor
+            elif audio_player:
+                if hasattr(audio_player, "set_playback_rate"):
+                    await audio_player.set_playback_rate(factor)
+                else:
+                    audio_player.playback_rate = factor
                 audio_player.update()
         except Exception:
             pass
 
-
-
     def on_pitch_change(e):
         nonlocal pitch_porcentaje
         val = round(float(e.control.value), 1)
-        # Efecto "imán" en el centro (0%) como en las mesas de mezclas reales
         if abs(val) <= 0.4:
             val = 0.0
             e.control.value = 0.0
@@ -7058,7 +7116,7 @@ def main(page: ft.Page):
         signo = "+" if val > 0 else ""
         lbl_pitch_valor.value = f"PITCH: {signo}{val:.1f}%"
         lbl_pitch_valor.color = ft.Colors.AMBER_300 if val == 0.0 else ft.Colors.CYAN_300
-        _aplicar_pitch_al_motor()
+        page.run_task(_aplicar_pitch_al_motor)
         page.update()
 
     def reset_pitch(e=None):
@@ -7067,8 +7125,10 @@ def main(page: ft.Page):
         slider_pitch.value = 0.0
         lbl_pitch_valor.value = "PITCH: 0.0%"
         lbl_pitch_valor.color = ft.Colors.AMBER_300
-        _aplicar_pitch_al_motor()
+        page.run_task(_aplicar_pitch_al_motor)
         page.update()
+
+
 
     slider_pitch = ft.Slider(
         min=-16.0,
