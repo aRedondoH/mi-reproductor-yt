@@ -492,36 +492,41 @@ def main(page: ft.Page):
         page.update()
 
     
+    async def cortar_todo_audio(detener_radio=True):
+        """Detiene al instante cualquier motor activo (local, stream, transición o radio)."""
+        nonlocal esta_reproduciendo, transicion_programada, en_transicion_global, ignorar_estados_hasta
+        ignorar_estados_hasta = time.monotonic() + 3.0
+        transicion_programada = False
+        en_transicion_global = False
+        esta_reproduciendo = False
+
+        if detener_radio:
+            await detener_radio_activa()
+
+        try:
+            if video_player:
+                video_player.volume = 100.0
+                await video_player.pause()
+            if audio_player:
+                audio_player.volume = 1.0
+                await audio_player.pause()
+        except Exception:
+            pass
+
+
     async def reproducir_indice(indice):
-        nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada, playlist_stream_cargada
-        await detener_radio_activa()
-
-    
-
-        if not en_transicion_global:
-            transicion_programada = False
-            try:
-                if video_player:
-                    video_player.volume = 100.0
-                else:
-                    audio_player.volume = 1.0
-            except Exception:
-                pass
-
-
-        if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
-            return
-
+        nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada, playlist_stream_cargada, token_cola_stream
+        
         token_reproduccion += 1
+        token_cola_stream += 1
         mi_token = token_reproduccion
-        indice_actual = indice
-        pausado_por_usuario = False
-        if not en_transicion_global:
-            transicion_programada = False
-        url_stream_actual = None
-        titulo_stream_actual = None
+        cambiando_pista = True
         modo_video_yt = False
         playlist_stream_cargada = False
+
+        await cortar_todo_audio(detener_radio=True)
+        if mi_token != token_reproduccion:
+            return
 
         nombre = canciones_locales[indice_actual]
         lbl_cancion_actual.value = os.path.splitext(nombre)[0]
@@ -1566,13 +1571,16 @@ def main(page: ft.Page):
 
         if (
             esta_reproduciendo
+            and not radio_actual_url
             and not cambiando_pista
             and not arrastrando_slider
             and not app_en_segundo_plano
+            and time.monotonic() >= ignorar_estados_hasta
             and slider_progreso.max > 15000
             and slider_progreso.value > (slider_progreso.max - 3000)
             and pos_ms < 1500
         ):
+
             if modo_video_yt and videos_yt_actuales and (indice_video_yt + 1) < len(videos_yt_actuales):
                 indice_video_yt += 1
                 v_sig, tit_sig = videos_yt_actuales[indice_video_yt]
@@ -2049,7 +2057,6 @@ def main(page: ft.Page):
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual, token_reproduccion
         nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, pistas_en_playlist_nativa, cambiando_pista, ignorar_estados_hasta, token_cola_stream
 
-        # 1. Invalidar inmediatamente cualquier carga anterior y BLOQUEAR salto a Mi Música
         token_reproduccion += 1
         mi_token_rep = token_reproduccion
 
@@ -2061,11 +2068,11 @@ def main(page: ft.Page):
         modo_video_yt = True
         playlist_local_cargada = False
         indice_actual = -1
-        ignorar_estados_hasta = time.monotonic() + 8.0
-        await detener_radio_activa()
 
+        await cortar_todo_audio(detener_radio=True)
         if mi_token_rep != token_reproduccion:
             return
+
 
         url_stream_actual = video_url
         if idx_lista is not None:
@@ -3293,7 +3300,14 @@ def main(page: ft.Page):
 
     async def reproducir_radio(nombre, stream_url):
         nonlocal modo_video_yt, indice_actual, esta_reproduciendo, pausado_por_usuario, playlist_local_cargada, playlist_stream_cargada
-        nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor
+        nonlocal radio_actual_url, radio_actual_nombre, radio_proxy_token, radio_proxy_servidor, token_reproduccion, token_cola_stream
+
+        token_reproduccion += 1
+        token_cola_stream += 1
+        mi_token_rep_radio = token_reproduccion
+
+        await cortar_todo_audio(detener_radio=False)
+
 
         if radio_grabando:
             _detener_grabacion_radio_sync()
@@ -3333,11 +3347,11 @@ def main(page: ft.Page):
             _crear_stream_con_buffer_metro, stream_url, mi_token_radio, nombre
         )
 
-
-        if mi_token_radio != radio_proxy_token:
+        if mi_token_radio != radio_proxy_token or mi_token_rep_radio != token_reproduccion:
             if srv_nuevo:
                 threading.Thread(target=srv_nuevo.shutdown, daemon=True).start()
             return
+
 
         radio_proxy_servidor = srv_nuevo
 
@@ -3374,6 +3388,9 @@ def main(page: ft.Page):
                 if mi_token_radio != radio_proxy_token:
                     return
                 await asyncio.wait_for(video_player.jump_to(0), timeout=4.0)
+                if mi_token_radio != radio_proxy_token or mi_token_rep_radio != token_reproduccion:
+                    return
+
                 await asyncio.wait_for(video_player.play(), timeout=4.0)
             else:
                 audio_player.src = url_buffer_local
@@ -4869,46 +4886,68 @@ def main(page: ft.Page):
 
 
 
+    cache_colas_para_ti = {}  # clave -> (lista_canciones, timestamp_expira)
+
     def _obtener_canciones_sueltas_spotify(artistas_lista):
+        clave_cache = "mix_" + "_".join(sorted(a.lower() for a in artistas_lista))
+        ahora = time.monotonic()
+        if clave_cache in cache_colas_para_ti:
+            cola_guardada, expira = cache_colas_para_ti[clave_cache]
+            if ahora < expira and cola_guardada:
+                copia = list(cola_guardada)
+                random.shuffle(copia)
+                return copia
+
         ctx = ssl._create_unverified_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         cola_propios = []
         cola_descubrimiento = []
         vistos = set()
+        lock_vistos = threading.Lock()
 
         def _buscar_en_catalogo(nombre_art, destino_lista, limite=6):
             pistas = _consultar_bases_datos_publicas(nombre_art, limite=limite)
             for artist, track in pistas:
                 titulo_limpio = f"{artist} - {track}"
-                if titulo_limpio.lower() not in vistos:
-                    vistos.add(titulo_limpio.lower())
-                    destino_lista.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
+                with lock_vistos:
+                    if titulo_limpio.lower() not in vistos:
+                        vistos.add(titulo_limpio.lower())
+                        destino_lista.append((f"ytsearch1:{titulo_limpio}", titulo_limpio))
 
-        limite_base = max(6, 20 // max(1, len(artistas_lista)))
-        for art in artistas_lista:
-            _buscar_en_catalogo(art, cola_propios, limite=limite_base)
-
-        artistas_similares = []
-        dz_host = "api." + "deezer" + ".com"
-        for art in artistas_lista[:3]:
+        def _buscar_similares(art):
+            dz_host = "api." + "deezer" + ".com"
+            encontrados = []
             try:
                 url_dz = f"https://{dz_host}/search/artist?q={urllib.parse.quote(art)}&limit=1"
-                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=4, context=ctx) as r_dz:
+                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=3, context=ctx) as r_dz:
                     res_dz = json.loads(r_dz.read().decode("utf-8", errors="ignore")).get("data") or []
                 if res_dz and res_dz[0].get("id"):
-                    art_id = res_dz[0]["id"]
-                    url_rel = f"https://{dz_host}/artist/{art_id}/related?limit=4"
-                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=4, context=ctx) as r_rel:
+                    url_rel = f"https://{dz_host}/artist/{res_dz[0]['id']}/related?limit=4"
+                    with urllib.request.urlopen(urllib.request.Request(url_rel, headers={"User-Agent": ua}), timeout=3, context=ctx) as r_rel:
                         for rel in (json.loads(r_rel.read().decode("utf-8", errors="ignore")).get("data") or []):
                             nom_rel = (rel.get("name") or "").strip()
                             if nom_rel and nom_rel.lower() not in [a.lower() for a in artistas_lista]:
-                                artistas_similares.append(nom_rel)
+                                encontrados.append(nom_rel)
             except Exception:
-                continue
+                pass
+            return encontrados
 
+        limite_base = max(6, 20 // max(1, len(artistas_lista)))
+        artistas_similares = []
 
-        for sim in list(dict.fromkeys(artistas_similares))[:5]:
-            _buscar_en_catalogo(sim, cola_descubrimiento, limite=3)
+        # Ejecutar búsquedas de artistas y similares en paralelo
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_propios = [pool.submit(_buscar_en_catalogo, art, cola_propios, limite_base) for art in artistas_lista]
+            f_sim = [pool.submit(_buscar_similares, art) for art in artistas_lista[:3]]
+            for f in f_propios:
+                f.result()
+            for f in f_sim:
+                artistas_similares.extend(f.result())
+
+            similares_unicos = list(dict.fromkeys(artistas_similares))[:5]
+            f_desc = [pool.submit(_buscar_en_catalogo, sim, cola_descubrimiento, 3) for sim in similares_unicos]
+            for f in f_desc:
+                f.result()
 
         random.shuffle(cola_propios)
         random.shuffle(cola_descubrimiento)
@@ -4928,7 +4967,11 @@ def main(page: ft.Page):
             for art in artistas_lista:
                 mezcla_final.append((f"ytsearch1:{art} audio", f"{art} - Mix"))
 
-        return mezcla_final[:30]
+        resultado = mezcla_final[:30]
+        if resultado:
+            cache_colas_para_ti[clave_cache] = (list(resultado), time.monotonic() + 3600)
+        return resultado
+
 
 
 
@@ -4998,13 +5041,17 @@ def main(page: ft.Page):
         await reproducir_video_youtube(v_url, tit, idx_lista=0)
 
 
-
     def _obtener_top_spotify_es():
+        ahora = time.monotonic()
+        if "top_es" in cache_colas_para_ti:
+            cola_g, exp = cache_colas_para_ti["top_es"]
+            if ahora < exp and cola_g:
+                return list(cola_g)
+
         ctx = ssl._create_unverified_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         cola = []
         vistos = set()
-
         host_dz = "api." + "deezer" + ".com"
         host_rss = "rss." + "applemarketingtools" + ".com"
 
@@ -5014,34 +5061,30 @@ def main(page: ft.Page):
                 vistos.add(consulta.lower())
                 cola.append((f"ytsearch1:{consulta}", consulta))
 
-        # Fuente 1: Deezer Top España y Chart Global
-        for path_dz in (
-            "/playlist/1116190041/tracks?limit=35",
-            "/chart/0/tracks?limit=35",
-        ):
+        for path_dz in ("/playlist/1116190041/tracks?limit=35", "/chart/0/tracks?limit=35"):
             if cola:
                 break
             try:
-                url_dz = f"https://{host_dz}{path_dz}"
-                with urllib.request.urlopen(urllib.request.Request(url_dz, headers={"User-Agent": ua}), timeout=5, context=ctx) as resp:
+                with urllib.request.urlopen(urllib.request.Request(f"https://{host_dz}{path_dz}", headers={"User-Agent": ua}), timeout=4, context=ctx) as resp:
                     datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 for tr in (datos.get("data") or []):
                     _meter((tr.get("artist") or {}).get("name", ""), tr.get("title_short") or tr.get("title", ""))
             except Exception:
                 continue
 
-        # Fuente 2: Apple Music RSS España
         if not cola:
             try:
-                url_rss = f"https://{host_rss}/api/v2/es/music/most-played/35/songs.json"
-                with urllib.request.urlopen(urllib.request.Request(url_rss, headers={"User-Agent": ua}), timeout=5, context=ctx) as resp_rss:
+                with urllib.request.urlopen(urllib.request.Request(f"https://{host_rss}/api/v2/es/music/most-played/35/songs.json", headers={"User-Agent": ua}), timeout=4, context=ctx) as resp_rss:
                     datos_rss = json.loads(resp_rss.read().decode("utf-8", errors="ignore"))
                 for item in ((datos_rss.get("feed") or {}).get("results") or []):
                     _meter(item.get("artistName", ""), item.get("name", ""))
             except Exception:
                 pass
 
-        return cola[:35]
+        res = cola[:35]
+        if res:
+            cache_colas_para_ti["top_es"] = (list(res), time.monotonic() + 3600)
+        return res
 
 
 
@@ -5517,30 +5560,26 @@ def main(page: ft.Page):
             page.update()
 
  
-
     def _obtener_sesiones_nuevas_favoritos(artistas_lista):
         anio_actual = time.strftime("%Y")
         yt_watch = "https" + "://www." + "youtube" + ".com/watch?v="
+        candidatos = artistas_lista[:6] if artistas_lista else ["Winson", "Amelie Lens", "Charlotte de Witte", "Keinemusik"]
         cola_sets = []
         vistos = set()
+        lock_sets = threading.Lock()
 
-        # Si el historial aún tiene pocos artistas, usar referentes de sesiones largas como respaldo
-        candidatos = artistas_lista[:6] if artistas_lista else ["Winson", "Amelie Lens", "Charlotte de Witte", "Keinemusik"]
-
-        ydl_opts = {
-            "extract_flat": "in_playlist",
-            "quiet": True,
-            "no_warnings": True,
-            "ignoreerrors": True,
-            "nocheckcertificate": True,
-            "socket_timeout": 10,
-        }
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            for art in candidatos:
-                try:
-                    consulta = f"ytsearch8:{art} dj set {anio_actual}"
-                    res = ydl.extract_info(consulta, download=False)
+        def _buscar_sets_artista(art):
+            ydl_opts = {
+                "extract_flat": "in_playlist",
+                "quiet": True,
+                "no_warnings": True,
+                "ignoreerrors": True,
+                "nocheckcertificate": True,
+                "socket_timeout": 6,
+            }
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    res = ydl.extract_info(f"ytsearch6:{art} dj set {anio_actual}", download=False)
                     for entry in ((res or {}).get("entries") or []):
                         if not entry:
                             continue
@@ -5548,18 +5587,22 @@ def main(page: ft.Page):
                         tit = (entry.get("title") or "").strip()
                         vid_id = entry.get("id") or ""
                         tit_low = tit.lower()
-
-                        # Filtrar estrictamente: >= 25 min (1500s)
-                        if dur >= 1500 and vid_id and vid_id not in vistos:
+                        if dur >= 1500 and vid_id:
                             if art.lower() in tit_low or any(k in tit_low for k in ("set", "boiler room", "hör", "live", "mix", "festival", "club")):
-                                vistos.add(vid_id)
-                                dur_min = int(dur // 60)
-                                cola_sets.append((f"{yt_watch}{vid_id}", f"{tit} ({dur_min} min)"))
-                except Exception:
-                    continue
+                                with lock_sets:
+                                    if vid_id not in vistos:
+                                        vistos.add(vid_id)
+                                        cola_sets.append((f"{yt_watch}{vid_id}", f"{tit} ({int(dur // 60)} min)"))
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for f in [pool.submit(_buscar_sets_artista, a) for a in candidatos]:
+                f.result()
 
         random.shuffle(cola_sets)
         return cola_sets[:20]
+   
 
     def _obtener_radar_novedades(artistas_lista):
         """Busca lanzamientos recientes usando Deezer/iTunes/MusicBrainz con respaldo en YouTube."""
