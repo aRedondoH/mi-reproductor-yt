@@ -1839,46 +1839,56 @@ def main(page: ft.Page):
 
         es_busqueda = url_objetivo.startswith("ytsearch")
         termino_limpio = re.sub(r"^ytsearch\d*:", "", url_objetivo).strip()
-        consulta_real = f"ytsearch1:{termino_limpio}" if es_busqueda else url_objetivo
+        consulta_real = f"ytsearch4:{termino_limpio} audio" if es_busqueda else url_objetivo
 
         info_descargada = None
         ydl_usado = None
 
-        # 1. Intento rápido en YouTube (timeout corto de 5s)
-        opts = {
-            "format": "bestaudio/best/b",
-            "quiet": True,
-            "no_warnings": True,
-            "nocheckcertificate": True,
-            "noplaylist": True,
-            "nopart": True,
-            "ignoreerrors": True,
-            "socket_timeout": 5,
-            "retries": 0,
-            "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
-        }
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                res_dl = ydl.extract_info(consulta_real, download=True)
-                if res_dl and "entries" in res_dl:
-                    entries = [e for e in (res_dl.get("entries") or []) if e]
-                    res_dl = entries[0] if entries else None
-                if res_dl:
-                    info_descargada = res_dl
-                    ydl_usado = ydl
-        except Exception:
-            pass
+        # 1. Buscar canción original en YouTube (mismos clientes estables + rotación)
+        for clientes in (["tv_embedded", "web_safari", "default"], ["android_vr", "web"]):
+            if info_descargada:
+                break
+            opts = {
+                "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                "quiet": True,
+                "no_warnings": True,
+                "nocheckcertificate": True,
+                "noplaylist": True,
+                "nopart": True,
+                "ignoreerrors": True,
+                "socket_timeout": 8,
+                "retries": 1,
+                "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
+                "extractor_args": {"youtube": {"player_client": clientes}},
+            }
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(consulta_real, download=False)
+                    if info and "entries" in info:
+                        entries = [e for e in (info.get("entries") or []) if e and (e.get("webpage_url") or e.get("url"))]
+                        # Priorizar duración normal de canción (entre 45s y 12 min) si no es DJ set
+                        if " min)" not in termino_limpio:
+                            normales = [e for e in entries if 45 <= (e.get("duration") or 180) <= 720]
+                            if normales:
+                                entries = normales + [e for e in entries if e not in normales]
+                        for cand in entries[:3]:
+                            u_cand = cand.get("webpage_url") or cand.get("url")
+                            res_dl = ydl.extract_info(u_cand, download=True)
+                            if res_dl:
+                                info_descargada = res_dl
+                                ydl_usado = ydl
+                                break
+                    elif info:
+                        res_dl = ydl.extract_info(url_objetivo, download=True)
+                        if res_dl:
+                            info_descargada = res_dl
+                            ydl_usado = ydl
+            except Exception:
+                continue
 
-        # 2. Si YouTube falla, intentar Audius al instante (API JSON directa, ~1s)
+        # 2. Respaldo en SoundCloud verificando que coincida el título/artista
         if not info_descargada and es_busqueda and termino_limpio:
-            ruta_pub, tit_pub, dur_pub = _descargar_audio_respaldo_publico(termino_limpio, carpeta_cache)
-            if ruta_pub and os.path.isfile(ruta_pub):
-                src_final = ruta_pub if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_pub)}"
-                cache_streams_yt[url_objetivo] = (src_final, tit_pub, dur_pub, time.monotonic() + 14400)
-                return src_final, tit_pub, dur_pub
-
-        # 3. Respaldo en SoundCloud (timeout 5s)
-        if not info_descargada and es_busqueda and termino_limpio:
+            palabras_clave = [p for p in re.findall(r"[a-z0-9]{3,}", termino_limpio.lower()) if p not in ("official", "audio", "video", "remix", "feat")]
             opts_sc = {
                 "format": "bestaudio/best",
                 "quiet": True,
@@ -1887,19 +1897,23 @@ def main(page: ft.Page):
                 "noplaylist": True,
                 "nopart": True,
                 "ignoreerrors": True,
-                "socket_timeout": 5,
+                "socket_timeout": 6,
                 "retries": 0,
                 "outtmpl": os.path.join(carpeta_cache, "sc_%(id)s.%(ext)s"),
             }
             try:
                 with yt_dlp.YoutubeDL(opts_sc) as ydl_sc:
-                    res_sc = ydl_sc.extract_info(f"scsearch1:{termino_limpio}", download=True)
-                    if res_sc and "entries" in res_sc:
-                        entries_sc = [e for e in (res_sc.get("entries") or []) if e]
-                        res_sc = entries_sc[0] if entries_sc else None
-                    if res_sc:
-                        info_descargada = res_sc
-                        ydl_usado = ydl_sc
+                    info_sc = ydl_sc.extract_info(f"scsearch3:{termino_limpio}", download=False)
+                    entries_sc = [e for e in ((info_sc or {}).get("entries") or []) if e and e.get("webpage_url")]
+                    for cand_sc in entries_sc:
+                        tit_sc = (cand_sc.get("title") or "").lower()
+                        if palabras_clave and not any(p in tit_sc for p in palabras_clave[:2]):
+                            continue
+                        res_sc = ydl_sc.extract_info(cand_sc["webpage_url"], download=True)
+                        if res_sc:
+                            info_descargada = res_sc
+                            ydl_usado = ydl_sc
+                            break
             except Exception:
                 pass
 
@@ -1911,7 +1925,7 @@ def main(page: ft.Page):
                     if vid_id and vid_id in f and not f.endswith(".part"):
                         ruta_local = os.path.join(carpeta_cache, f)
                         break
-            if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 0:
+            if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 10000:
                 src_final = ruta_local if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_local)}"
                 tit_final = info_descargada.get("title", "")
                 dur_final = int((info_descargada.get("duration") or 0) * 1000)
@@ -1919,6 +1933,7 @@ def main(page: ft.Page):
                 return src_final, tit_final, dur_final
 
         return None, "", 0
+
 
 
 
@@ -2034,7 +2049,7 @@ def main(page: ft.Page):
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual, token_reproduccion
         nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, pistas_en_playlist_nativa, cambiando_pista, ignorar_estados_hasta, token_cola_stream
 
-        # 1. Invalidar inmediatamente cualquier carga o lista anterior en curso
+        # 1. Invalidar inmediatamente cualquier carga anterior y BLOQUEAR salto a Mi Música
         token_reproduccion += 1
         mi_token_rep = token_reproduccion
 
@@ -2043,13 +2058,15 @@ def main(page: ft.Page):
         mi_token_cola = token_cola_stream
 
         cambiando_pista = True
-        ignorar_estados_hasta = time.monotonic() + 3.0
+        modo_video_yt = True
+        playlist_local_cargada = False
+        indice_actual = -1
+        ignorar_estados_hasta = time.monotonic() + 8.0
         await detener_radio_activa()
 
         if mi_token_rep != token_reproduccion:
             return
 
-        indice_actual = -1
         url_stream_actual = video_url
         if idx_lista is not None:
             indice_video_yt = idx_lista
@@ -2072,6 +2089,7 @@ def main(page: ft.Page):
         await actualizar_notificacion_bloqueo(titulo_custom=titulo)
         if not app_en_segundo_plano:
             page.update()
+
 
         async def _saltar_si_falla(motivo):
             nonlocal cambiando_pista, indice_video_yt
@@ -5680,9 +5698,7 @@ def main(page: ft.Page):
 
 
     async def reproducir_mix_prompt(texto_prompt, descargar=False):
-        nonlocal videos_yt_actuales, indice_video_yt, cambiando_pista, token_reproduccion
-        token_reproduccion += 1
-        mi_token_mix = token_reproduccion
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
         prompt = (texto_prompt or "").strip()
         if not prompt:
             return
@@ -5698,7 +5714,8 @@ def main(page: ft.Page):
                 page.update()
             return
 
-        cambiando_pista = True
+        token_reproduccion += 1
+        mi_token_mix = token_reproduccion
         lbl_cancion_actual.value = f"Creando mix: {prompt}..."
         lbl_tiempo.value = "00:00 / 00:00"
         slider_progreso.max = 100
@@ -5707,19 +5724,19 @@ def main(page: ft.Page):
         page.update()
 
         cola = await asyncio.to_thread(_generar_cola_desde_prompt, prompt)
+        if mi_token_mix != token_reproduccion:
+            return
+
         if not cola:
-            cambiando_pista = False
             barra_carga_stream.visible = False
             lbl_cancion_actual.value = "No se encontraron canciones para ese prompt."
             page.update()
             return
 
-        if mi_token_mix != token_reproduccion:
-            return
-
         videos_yt_actuales = cola
         indice_video_yt = 0
         await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
+
 
 
 
