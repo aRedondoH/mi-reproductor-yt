@@ -33,7 +33,7 @@ try:
     os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 except Exception:
     pass
-ssl._create_default_https_context = ssl._create_unverified_context
+# Validación TLS del sistema habilitada; no desactivar certificados.
 
 
 try:
@@ -43,6 +43,17 @@ except ImportError:
 
 
 from concurrent.futures import ThreadPoolExecutor
+
+# Límites conservadores para evitar saturar red, CPU y almacenamiento en móviles.
+MAX_HILOS_DESCARGA = max(1, min(3, os.cpu_count() or 2))
+MAX_DESCARGAS_FRAGMENTOS = 3
+
+def limitar_hilos_descarga(valor=None):
+    try:
+        solicitado = int(valor or MAX_HILOS_DESCARGA)
+    except (TypeError, ValueError):
+        solicitado = MAX_HILOS_DESCARGA
+    return max(1, min(MAX_HILOS_DESCARGA, solicitado))
 
 try:
     import spaces
@@ -71,6 +82,18 @@ def main(page: ft.Page):
 
     permisos = fph.PermissionHandler()
     prefs = ft.SharedPreferences()
+
+    class _LoggerSilencioso:
+        def debug(self, msg): pass
+        def warning(self, msg): pass
+        def error(self, msg): pass
+
+    clientes_yt_orden = [
+        ['android_sdkless', 'default'],
+        ['android_sdkless', 'web'],
+    ]
+
+
 
 
     ultima_caratula_cache = (None, None)
@@ -789,7 +812,7 @@ def main(page: ft.Page):
                 endpoint = "/api/search?q=" + q
                 url_api = "https://" + host + endpoint
                 req = urllib.request.Request(url_api, headers={"User-Agent": "DescargadorParalelo/1.0"})
-                ctx = ssl._create_unverified_context()
+                ctx = ssl.create_default_context()
                 with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
                     datos = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 if isinstance(datos, list) and datos:
@@ -1076,7 +1099,7 @@ def main(page: ft.Page):
     def _descargar_bytes_url(url_img):
         if not url_img:
             return None
-        ctx = ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         url_limpia = url_img.split("?")[0]
         candidatas = []
         if "i.ytimg.com" in url_limpia:
@@ -1195,7 +1218,7 @@ def main(page: ft.Page):
                 "quiet": True,
                 "no_warnings": True,
                 "ignoreerrors": True,
-                "nocheckcertificate": True,
+                "nocheckcertificate": False,
                 "socket_timeout": 10,
                 "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
             }
@@ -1256,13 +1279,15 @@ def main(page: ft.Page):
 
     def descargar_playlist(url, max_hilos):
         nonlocal descarga_en_curso
+        max_hilos = limitar_hilos_descarga(max_hilos)
+        carpeta_destino = ruta_actual
         if descarga_en_curso:
             log("⚠ Ya hay una descarga en curso. Espera a que termine.")
             return
 
         descarga_en_curso = True
         try:
-            os.makedirs(ruta_actual, exist_ok=True)
+            os.makedirs(carpeta_destino, exist_ok=True)
 
             def _prep_ui():
                 btn_descargar.disabled = True
@@ -1278,7 +1303,13 @@ def main(page: ft.Page):
                 'quiet': True,
                 'ignoreerrors': True,
                 'no_warnings': True,
-                'nocheckcertificate': True,
+                'logger': _LoggerSilencioso(),
+                'nocheckcertificate': False,
+                    'continuedl': True,
+                    'overwrites': False,
+                    'file_access_retries': 3,
+                    'fragment_retries': 5,
+                    'concurrent_fragment_downloads': MAX_DESCARGAS_FRAGMENTOS,
             }
 
             urls_videos = []
@@ -1328,63 +1359,91 @@ def main(page: ft.Page):
             def descargar_una(item):
                 nonlocal completadas, exitosas, fallidas
                 video_url, titulo_previo = item
-                carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
+                carpeta_caratulas = os.path.join(carpeta_destino, ".caratulas")
                 os.makedirs(carpeta_caratulas, exist_ok=True)
 
-                ydl_opts = {
-                    'format': 'bestaudio[ext=m4a]/bestaudio/best/b',
-                    'noplaylist': True,
-                    'outtmpl': {
-                        'default': f'{ruta_actual}/%(title)s.%(ext)s',
-                        'thumbnail': f'{carpeta_caratulas}/%(title)s.%(ext)s',
-                    },
-                    'writethumbnail': True,
-                    'ignoreerrors': False,
-                    'abort_on_error': False,
-                    'quiet': True,
-                    'no_warnings': True,
-                    'nocheckcertificate': True,
-                    'retries': 3,
-                    'fragment_retries': 3,
-                    'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv_embedded', 'web']}},
-                }
+
+                clientes_yt = [
+                    ['ios', 'mweb'],
+                    ['tv_embedded', 'web_safari'],
+                    ['android_sdkless', 'default'],
+                ]
+
+                descargado_ok = False
+                ultimo_err = None
+
+                for clientes in list(clientes_yt_orden):
+                    ydl_opts = {
+                        'format': 'bestaudio[ext=m4a]/bestaudio/best/b',
+                        'noplaylist': True,
+                        'outtmpl': {
+                            'default': os.path.join(carpeta_destino, '%(title)s [%(id)s].%(ext)s'),
+                            'thumbnail': f'{carpeta_caratulas}/%(title)s.%(ext)s',
+                        },
+                        'writethumbnail': True,
+                        'ignoreerrors': False,
+                        'abort_on_error': False,
+                        'quiet': True,
+                        'no_warnings': True,
+                        'logger': _LoggerSilencioso(),
+                        'nocheckcertificate': False,
+                        'continuedl': True,
+                        'overwrites': False,
+                        'file_access_retries': 3,
+                        'fragment_retries': 5,
+                        'concurrent_fragment_downloads': MAX_DESCARGAS_FRAGMENTOS,
+                        'retries': 3,
+                        'extractor_retries': 3,
+                        'extractor_args': {'youtube': {'player_client': clientes}},
+                    }
+                    if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                        ydl_opts['cookiesfrombrowser'] = ('firefox',)
+
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info_video = ydl.extract_info(video_url, download=True)
+                            if not info_video:
+                                raise RuntimeError("Vídeo privado, eliminado o no disponible")
+                            ruta_archivo = ydl.prepare_filename(info_video)
+                            if not os.path.exists(ruta_archivo):
+                                raise RuntimeError("No se generó el archivo descargado")
+                            titulo_real = info_video.get('title') or titulo_previo
+                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+
+                            try:
+                                incrustar_caratula_en_audio(
+                                    ruta_archivo, info_video.get("thumbnail"), carpeta_caratulas, base_nombre
+                                )
+                            except Exception:
+                                pass
+                            if clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                                clientes_yt_orden.remove(clientes)
+                                clientes_yt_orden.insert(0, clientes)
+                            with ui_lock:
+                                exitosas += 1
+                            log(f"✔ [{clientes[0]}] Descarga finalizada: {titulo_real}")
+                            descargado_ok = True
+                            break
+                    except BaseException as e:
+                        ultimo_err = e
+                        continue
 
 
-                try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info_video = ydl.extract_info(video_url, download=True)
-                        if not info_video:
-                            raise RuntimeError("Vídeo privado, eliminado o no disponible")
-                        ruta_archivo = ydl.prepare_filename(info_video)
-                        if not os.path.exists(ruta_archivo):
-                            raise RuntimeError("No se generó el archivo descargado")
-                        titulo_real = info_video.get('title') or titulo_previo
-                        base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
 
-                        try:
-                            incrustar_caratula_en_audio(
-                                ruta_archivo, info_video.get("thumbnail"), carpeta_caratulas, base_nombre
-                            )
-                        except Exception:
-                            pass
-                        with ui_lock:
-                            exitosas += 1
-                        log(f"✔ Descarga finalizada (.m4a): {titulo_real}")
-                except BaseException as e:
+                if not descargado_ok:
                     with ui_lock:
                         fallidas += 1
-                    msg_error = str(e).replace("ERROR: ", "").strip() or "Error desconocido"
+                    msg_error = str(ultimo_err).replace("ERROR: ", "").strip() or "Error desconocido"
                     log(f"✖ Falló ({titulo_previo}): {msg_error[:75]}")
-                finally:
-                    with ui_lock:
-                        completadas += 1
-                        c_snap, e_snap, f_snap = completadas, exitosas, fallidas
-                    def _prog():
-                        progress_bar.value = c_snap / total
-                        status_text.value = f"Progreso: {c_snap}/{total} (✔ {e_snap} | ✖ {f_snap})"
-                    ui_sync(_prog)
 
-            with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                with ui_lock:
+                    completadas += 1
+                    c_snap, e_snap, f_snap = completadas, exitosas, fallidas
+                def _prog():
+                    progress_bar.value = c_snap / total
+                    status_text.value = f"Progreso: {c_snap}/{total} (✔ {e_snap} | ✖ {f_snap})"
+                ui_sync(_prog)
+            with ThreadPoolExecutor(max_workers=limitar_hilos_descarga(max_hilos)) as executor:
                 futures = [executor.submit(descargar_una, item) for item in urls_videos]
                 for f in futures:
                     try:
@@ -1393,12 +1452,14 @@ def main(page: ft.Page):
                         pass
 
             def _fin_total():
-                escanear_canciones()
+                if ruta_actual == carpeta_destino:
+                    escanear_canciones()
                 status_text.value = f"¡Finalizado! ✔ {exitosas} descargadas | ✖ {fallidas} fallidas"
                 btn_descargar.disabled = False
             ui_sync(_fin_total)
         finally:
             descarga_en_curso = False
+
 
 
     def iniciar_descarga_desde_busqueda(url_destino, hilos):
@@ -1413,7 +1474,7 @@ def main(page: ft.Page):
             status_text.value = "Por favor, introduce un enlace válido."
             page.update()
             return
-        max_hilos = os.cpu_count() or 4
+        max_hilos = limitar_hilos_descarga()
         threading.Thread(target=descargar_playlist, args=(url, max_hilos), daemon=True).start()
 
     btn_descargar = ft.Button("Descargar Todo", icon=ft.Icons.DOWNLOAD, on_click=iniciar_click)
@@ -1778,9 +1839,11 @@ def main(page: ft.Page):
     
     cache_streams_yt = {}
     descargas_en_curso_yt = {}
+    _locks_cache_yt = {}
+    _locks_cache_yt_guard = threading.Lock()
     
     def _descargar_audio_respaldo_publico(termino_busqueda, carpeta_cache):
-        ctx = ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         q_enc = urllib.parse.quote(termino_busqueda)
         hash_id = hashlib.md5(termino_busqueda.encode("utf-8", errors="ignore")).hexdigest()[:12]
@@ -1836,7 +1899,7 @@ def main(page: ft.Page):
 
 
 
-    def _descargar_a_cache_sync(url_objetivo):
+    def _descargar_a_cache_sync_impl(url_objetivo):
         ahora = time.monotonic()
         if url_objetivo in cache_streams_yt:
             src_cache, tit_cache, dur_cache, expira = cache_streams_yt[url_objetivo]
@@ -1868,22 +1931,29 @@ def main(page: ft.Page):
         ydl_usado = None
 
         # 1. Priorizar descarga directa HTTP (sin fragmentos HLS) para máxima velocidad y compatibilidad Web/Android
-        for clientes in (["tv_embedded", "web_safari", "default"], ["android_vr", "web"]):
+        for clientes in list(clientes_yt_orden):
             if info_descargada:
                 break
             opts = {
-                "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best",
+                "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best/b",
                 "quiet": True,
                 "no_warnings": True,
-                "nocheckcertificate": True,
+                "logger": _LoggerSilencioso(),
+                "nocheckcertificate": False,
                 "noplaylist": True,
-                "nopart": True,
+                "continuedl": True,
+                "overwrites": False,
+                "file_access_retries": 3,
+                "fragment_retries": 5,
+                "concurrent_fragment_downloads": MAX_DESCARGAS_FRAGMENTOS,
                 "ignoreerrors": True,
-                "socket_timeout": 8,
-                "retries": 1,
+                "socket_timeout": 15,
+                "retries": 3,
+                "extractor_retries": 3,
                 "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
                 "extractor_args": {"youtube": {"player_client": clientes}},
             }
+
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(consulta_real, download=False)
@@ -1905,8 +1975,12 @@ def main(page: ft.Page):
                         if res_dl:
                             info_descargada = res_dl
                             ydl_usado = ydl
+                if info_descargada and clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                    clientes_yt_orden.remove(clientes)
+                    clientes_yt_orden.insert(0, clientes)
             except Exception:
                 continue
+
 
       
 
@@ -1917,12 +1991,16 @@ def main(page: ft.Page):
                 "format": "bestaudio/best",
                 "quiet": True,
                 "no_warnings": True,
-                "nocheckcertificate": True,
+                "nocheckcertificate": False,
                 "noplaylist": True,
-                "nopart": True,
+                "continuedl": True,
+                "overwrites": False,
+                "file_access_retries": 3,
+                "fragment_retries": 5,
                 "ignoreerrors": True,
-                "socket_timeout": 6,
-                "retries": 0,
+                "socket_timeout": 12,
+                "retries": 2,
+                "extractor_retries": 2,
                 "outtmpl": os.path.join(carpeta_cache, "sc_%(id)s.%(ext)s"),
             }
             try:
@@ -1958,18 +2036,12 @@ def main(page: ft.Page):
 
         return None, "", 0
 
-
-
-
-
-
-
-
-
-  
-
-
-
+    def _descargar_a_cache_sync(url_objetivo):
+        # Single-flight por URL: reproducción y precarga comparten el mismo trabajo.
+        with _locks_cache_yt_guard:
+            lock = _locks_cache_yt.setdefault(url_objetivo, threading.Lock())
+        with lock:
+            return _descargar_a_cache_sync_impl(url_objetivo)
 
 
     async def obtener_archivo_cache_yt(url_objetivo):
@@ -1984,7 +2056,7 @@ def main(page: ft.Page):
         finally:
             descargas_en_curso_yt.pop(url_objetivo, None)
 
-    semaforo_precarga = asyncio.Semaphore(3)
+    semaforo_precarga = asyncio.Semaphore(2)
 
     playlist_stream_cargada = False
     base_idx_stream_nativa = 0
@@ -2029,7 +2101,7 @@ def main(page: ft.Page):
             0 <= indice_video_yt < total
             and " min)" in videos_yt_actuales[indice_video_yt][1]
         )
-        max_salto = 2 if es_sesion_larga else 9
+        max_salto = 2 if es_sesion_larga else 3
         indices_siguientes = []
         for salto in range(1, max_salto):
             if total > salto:
@@ -2318,7 +2390,7 @@ def main(page: ft.Page):
                 "quiet": True,
                 "no_warnings": True,
                 "ignoreerrors": True,
-                "nocheckcertificate": True,
+                "nocheckcertificate": False,
                 "socket_timeout": 10,
             }
 
@@ -2400,11 +2472,11 @@ def main(page: ft.Page):
                             leading=portada,
                             title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                             subtitle=ft.Text(subtitulo, size=11, color=ft.Colors.AMBER_200),
-                            on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, os.cpu_count() or 4),
+                            on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, limitar_hilos_descarga()),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
                                 tooltip="Descargar todas las canciones",
-                                on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, os.cpu_count() or 4),
+                                on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, limitar_hilos_descarga()),
                             ),
                         )
                     )
@@ -2566,7 +2638,7 @@ def main(page: ft.Page):
                 return
 
         def _buscar_catalogo_spotify():
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
             ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 
             # 1. Buscar playlists reales de Spotify
@@ -3134,7 +3206,7 @@ def main(page: ft.Page):
                     pass
 
         def _descargador_resiliente():
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
             url_real = _resolver_url_stream_directa(url_origen, ctx)
             while radio_proxy_token == token_actual:
                 try:
@@ -3527,7 +3599,7 @@ def main(page: ft.Page):
                 "fi1.api.radio-browser.info",
                 "at1.api.radio-browser.info",
             ]
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
 
             for host in servidores:
                 try:
@@ -3656,7 +3728,7 @@ def main(page: ft.Page):
 
         def _reconocer_estilo_shazam(url_stream, api_token):
             import uuid
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
 
             try:
                 req_icy = urllib.request.Request(
@@ -3928,7 +4000,7 @@ def main(page: ft.Page):
 
         def _fetch():
             import hmac, struct
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
             ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
             base_headers = {
                 "Cookie": f"sp_dc={cookie}",
@@ -4138,7 +4210,7 @@ def main(page: ft.Page):
             raise RuntimeError(f"No se encontró hash para {operation_name}.")
 
         def _post(tok, ctok):
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
             payload = json.dumps({
                 "variables": variables,
                 "operationName": operation_name,
@@ -4243,7 +4315,7 @@ def main(page: ft.Page):
             await _obtener_token_web_sp_dc()
 
         def _req(tok):
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
             api_host = "api." + "spotify" + ".com"
             url = endpoint if endpoint.startswith("http") else ("https://" + api_host + "/v1" + endpoint)
             req = urllib.request.Request(
@@ -4333,7 +4405,7 @@ def main(page: ft.Page):
                 os.makedirs(ruta_actual, exist_ok=True)
                 total = len(canciones_busqueda)
                 completadas = exitosas = fallidas = 0
-                max_hilos = os.cpu_count() or 4
+                max_hilos = limitar_hilos_descarga()
 
                 ui_sync(lambda: (
                     setattr(btn_descargar, "disabled", True),
@@ -4348,49 +4420,66 @@ def main(page: ft.Page):
                     yt_query, nombre_pista = item
                     carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
                     os.makedirs(carpeta_caratulas, exist_ok=True)
-                    ydl_opts = {
-                        "format": "bestaudio[ext=m4a]/bestaudio/best/b",
-                        "noplaylist": True,
-                        "outtmpl": {
-                            "default": f"{carpeta_destino}/%(title)s.%(ext)s",
-                            "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
-                        },
-                        "writethumbnail": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                        "nocheckcertificate": True,
-                        "retries": 3,
-                        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded", "web"]}},
-                    }
+
+                    descargado_ok = False
+                    ultimo_err = None
+
+                    for clientes in list(clientes_yt_orden):
+                        ydl_opts = {
+                            "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                            "noplaylist": True,
+                            "outtmpl": {
+                                "default": os.path.join(ruta_actual, "%(title)s.%(ext)s"),
+                                "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
+                            },
+                            "writethumbnail": True,
+                            "quiet": True,
+                            "no_warnings": True,
+                            "logger": _LoggerSilencioso(),
+                            "nocheckcertificate": False,
+                            "retries": 3,
+                            "extractor_args": {"youtube": {"player_client": clientes}},
+                        }
+                        if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                            ydl_opts['cookiesfrombrowser'] = ('firefox',)
+                        try:
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                info = ydl.extract_info(yt_query, download=True)
+                                entry = (info.get("entries") or [info])[0] if info else None
+                                if not entry:
+                                    raise RuntimeError("No encontrada")
+                                ruta_archivo = ydl.prepare_filename(entry)
+                                base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                                incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
+                                if clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                                    clientes_yt_orden.remove(clientes)
+                                    clientes_yt_orden.insert(0, clientes)
+                                with ui_lock:
+                                    exitosas += 1
+                                log(f"✔ [{clientes[0]}] {nombre_pista}")
+                                descargado_ok = True
+                                break
+                        except Exception as err:
+                            ultimo_err = err
+                            continue
 
 
-                    try:
 
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(yt_query, download=True)
-                            entry = (info.get("entries") or [info])[0] if info else None
-                            if not entry:
-                                raise RuntimeError("No encontrada")
-                            ruta_archivo = ydl.prepare_filename(entry)
-                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
-                            incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
-                            with ui_lock:
-                                exitosas += 1
-                            log(f"✔ {nombre_pista}")
-                    except Exception as err:
+                    if not descargado_ok:
                         with ui_lock:
                             fallidas += 1
-                        log(f"✖ {nombre_pista}: {str(err)[:50]}")
-                    finally:
-                        with ui_lock:
-                            completadas += 1
-                            c_s, e_s, f_s = completadas, exitosas, fallidas
-                        ui_sync(lambda: (
-                            setattr(progress_bar, "value", c_s / total),
-                            setattr(status_text, "value", f"Spotify: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
-                        ))
+                        log(f"✖ {nombre_pista}: {str(ultimo_err)[:50]}")
 
-                with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                    with ui_lock:
+                        completadas += 1
+                        c_s, e_s, f_s = completadas, exitosas, fallidas
+                    ui_sync(lambda: (
+                        setattr(progress_bar, "value", c_s / total),
+                        setattr(status_text, "value", f"Spotify: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
+                    ))
+
+
+                with ThreadPoolExecutor(max_workers=limitar_hilos_descarga(max_hilos)) as executor:
                     for f in [executor.submit(_bajar_pista, it) for it in canciones_busqueda]:
                         try:
                             f.result()
@@ -4481,7 +4570,7 @@ def main(page: ft.Page):
                 os.makedirs(ruta_actual, exist_ok=True)
                 total = len(todas_las_canciones)
                 completadas = exitosas = fallidas = 0
-                max_hilos = os.cpu_count() or 4
+                max_hilos = limitar_hilos_descarga()
 
                 ui_sync(lambda: (
                     setattr(btn_descargar, "disabled", True),
@@ -4498,47 +4587,64 @@ def main(page: ft.Page):
                     carpeta_caratulas = os.path.join(carpeta_destino, ".caratulas")
                     os.makedirs(carpeta_caratulas, exist_ok=True)
 
-                    ydl_opts = {
-                        "format": "bestaudio[ext=m4a]/bestaudio/best/b",
-                        "noplaylist": True,
-                        "outtmpl": {
-                            "default": f"{ruta_actual}/%(title)s.%(ext)s",
-                            "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
-                        },
-                        "writethumbnail": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                        "nocheckcertificate": True,
-                        "retries": 3,
-                        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded", "web"]}},
-                    }
+                    descargado_ok = False
+                    ultimo_err = None
 
-                    try:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(yt_query, download=True)
-                            entry = (info.get("entries") or [info])[0] if info else None
-                            if not entry:
-                                raise RuntimeError("No encontrada")
-                            ruta_archivo = ydl.prepare_filename(entry)
-                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
-                            incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
-                            with ui_lock:
-                                exitosas += 1
-                            log(f"✔ [{nombre_carpeta}] {nombre_pista}")
-                    except Exception as err:
+                    for clientes in list(clientes_yt_orden):
+                        ydl_opts = {
+                            "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                            "noplaylist": True,
+                            "outtmpl": {
+                                "default": os.path.join(carpeta_destino, "%(title)s.%(ext)s"),
+                                "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
+                            },
+                            "writethumbnail": True,
+                            "quiet": True,
+                            "no_warnings": True,
+                            "logger": _LoggerSilencioso(),
+                            "nocheckcertificate": False,
+                            "retries": 3,
+                            "extractor_args": {"youtube": {"player_client": clientes}},
+                        }
+                        if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                            ydl_opts['cookiesfrombrowser'] = ('firefox',)
+                        try:
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                info = ydl.extract_info(yt_query, download=True)
+                                entry = (info.get("entries") or [info])[0] if info else None
+                                if not entry:
+                                    raise RuntimeError("No encontrada")
+                                ruta_archivo = ydl.prepare_filename(entry)
+                                base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                                incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
+                                if clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                                    clientes_yt_orden.remove(clientes)
+                                    clientes_yt_orden.insert(0, clientes)
+                                with ui_lock:
+                                    exitosas += 1
+                                log(f"✔ [{clientes[0]}] [{nombre_carpeta}] {nombre_pista}")
+                                descargado_ok = True
+                                break
+                        except Exception as err:
+                            ultimo_err = err
+                            continue
+
+
+
+                    if not descargado_ok:
                         with ui_lock:
                             fallidas += 1
-                        log(f"✖ [{nombre_carpeta}] {nombre_pista}: {str(err)[:50]}")
-                    finally:
-                        with ui_lock:
-                            completadas += 1
-                            c_s, e_s, f_s = completadas, exitosas, fallidas
-                        ui_sync(lambda: (
-                            setattr(progress_bar, "value", c_s / total),
-                            setattr(status_text, "value", f"Spotify Total: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
-                        ))
+                        log(f"✖ [{nombre_carpeta}] {nombre_pista}: {str(ultimo_err)[:50]}")
 
-                with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                    with ui_lock:
+                        completadas += 1
+                        c_s, e_s, f_s = completadas, exitosas, fallidas
+                    ui_sync(lambda: (
+                        setattr(progress_bar, "value", c_s / total),
+                        setattr(status_text, "value", f"Spotify Total: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
+                    ))
+
+                with ThreadPoolExecutor(max_workers=limitar_hilos_descarga(max_hilos)) as executor:
                     for f in [executor.submit(_bajar_pista, it) for it in todas_las_canciones]:
                         try:
                             f.result()
@@ -4554,6 +4660,7 @@ def main(page: ft.Page):
                 descarga_en_curso = False
 
         threading.Thread(target=_lanzar_descarga_masiva, daemon=True).start()
+
 
 
 
@@ -4877,7 +4984,7 @@ def main(page: ft.Page):
         
 
     def _consultar_bases_datos_publicas(termino, limite=25):
-        ctx = ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         resultados = []
         vistos = set()
@@ -4944,7 +5051,7 @@ def main(page: ft.Page):
                 random.shuffle(copia)
                 return copia
 
-        ctx = ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         cola_propios = []
         cola_descubrimiento = []
@@ -4982,7 +5089,7 @@ def main(page: ft.Page):
         artistas_similares = []
 
         # Ejecutar búsquedas de artistas y similares en paralelo
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             f_propios = [pool.submit(_buscar_en_catalogo, art, cola_propios, limite_base) for art in artistas_lista]
             f_sim = [pool.submit(_buscar_similares, art) for art in artistas_lista[:3]]
             for f in f_propios:
@@ -5028,7 +5135,7 @@ def main(page: ft.Page):
             return
 
         def _fetch_covers():
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
             ua = "Mozilla/5.0"
             it_host = "itunes.apple" + ".com"
             hubo = False
@@ -5094,7 +5201,7 @@ def main(page: ft.Page):
             if ahora < exp and cola_g:
                 return list(cola_g)
 
-        ctx = ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         cola = []
         vistos = set()
@@ -5189,7 +5296,7 @@ def main(page: ft.Page):
                 os.makedirs(ruta_actual, exist_ok=True)
                 total = len(cola_canciones)
                 completadas = exitosas = fallidas = 0
-                max_hilos = os.cpu_count() or 4
+                max_hilos = limitar_hilos_descarga()
 
                 ui_sync(lambda: (
                     setattr(btn_descargar, "disabled", True),
@@ -5204,47 +5311,65 @@ def main(page: ft.Page):
                     yt_query, titulo_pista = item
                     carpeta_caratulas = os.path.join(ruta_actual, ".caratulas")
                     os.makedirs(carpeta_caratulas, exist_ok=True)
-                    ydl_opts = {
-                        "format": "bestaudio[ext=m4a]/bestaudio/best/b",
-                        "noplaylist": True,
-                        "outtmpl": {
-                            "default": f"{ruta_actual}/%(title)s.%(ext)s",
-                            "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
-                        },
-                        "writethumbnail": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                        "nocheckcertificate": True,
-                        "retries": 3,
-                        "extractor_args": {"youtube": {"player_client": ["android_vr", "tv_embedded", "web"]}},
-                    }
 
-                    try:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(yt_query, download=True)
-                            entry = (info.get("entries") or [info])[0] if info else None
-                            if not entry:
-                                raise RuntimeError("No encontrada")
-                            ruta_archivo = ydl.prepare_filename(entry)
-                            base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
-                            incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
-                            with ui_lock:
-                                exitosas += 1
-                            log(f"✔ {titulo_pista}")
-                    except Exception as err:
+                    descargado_ok = False
+                    ultimo_err = None
+
+                    for clientes in list(clientes_yt_orden):
+                        ydl_opts = {
+                            "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                            "noplaylist": True,
+                            "outtmpl": {
+                                "default": os.path.join(ruta_actual, "%(title)s.%(ext)s"),
+                                "thumbnail": f"{carpeta_caratulas}/%(title)s.%(ext)s",
+                            },
+                            "writethumbnail": True,
+                            "quiet": True,
+                            "no_warnings": True,
+                            "logger": _LoggerSilencioso(),
+                            "nocheckcertificate": False,
+                            "retries": 3,
+                            "extractor_args": {"youtube": {"player_client": clientes}},
+                        }
+                        if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                            ydl_opts['cookiesfrombrowser'] = ('firefox',)
+                        try:
+                            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                                info = ydl.extract_info(yt_query, download=True)
+                                entry = (info.get("entries") or [info])[0] if info else None
+                                if not entry:
+                                    raise RuntimeError("No encontrada")
+                                ruta_archivo = ydl.prepare_filename(entry)
+                                base_nombre, _ = os.path.splitext(os.path.basename(ruta_archivo))
+                                incrustar_caratula_en_audio(ruta_archivo, entry.get("thumbnail"), carpeta_caratulas, base_nombre)
+                                if clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                                    clientes_yt_orden.remove(clientes)
+                                    clientes_yt_orden.insert(0, clientes)
+                                with ui_lock:
+                                    exitosas += 1
+                                log(f"✔ [{clientes[0]}] {titulo_pista}")
+                                descargado_ok = True
+                                break
+                        except Exception as err:
+                            ultimo_err = err
+                            continue
+
+
+
+                    if not descargado_ok:
                         with ui_lock:
                             fallidas += 1
-                        log(f"✖ {titulo_pista}: {str(err)[:50]}")
-                    finally:
-                        with ui_lock:
-                            completadas += 1
-                            c_s, e_s, f_s = completadas, exitosas, fallidas
-                        ui_sync(lambda: (
-                            setattr(progress_bar, "value", c_s / total),
-                            setattr(status_text, "value", f"{nombre_lista}: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
-                        ))
+                        log(f"✖ {titulo_pista}: {str(ultimo_err)[:50]}")
 
-                with ThreadPoolExecutor(max_workers=max_hilos) as executor:
+                    with ui_lock:
+                        completadas += 1
+                        c_s, e_s, f_s = completadas, exitosas, fallidas
+                    ui_sync(lambda: (
+                        setattr(progress_bar, "value", c_s / total),
+                        setattr(status_text, "value", f"{nombre_lista}: {c_s}/{total} (✔ {e_s} | ✖ {f_s})"),
+                    ))
+
+                with ThreadPoolExecutor(max_workers=limitar_hilos_descarga(max_hilos)) as executor:
                     for f in [executor.submit(_bajar_item, it) for it in cola_canciones]:
                         try:
                             f.result()
@@ -5258,6 +5383,7 @@ def main(page: ft.Page):
                 ))
             finally:
                 descarga_en_curso = False
+
 
         threading.Thread(target=_tarea_descarga_cola, daemon=True).start()
         
@@ -5418,7 +5544,7 @@ def main(page: ft.Page):
 
     def _obtener_musica_que_escucha_artista(nombre_persona):
         """Busca playlists y canciones reales que escucha un artista o famoso mediante yt_dlp, Deezer e iTunes."""
-        ctx = ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
         cola = []
         vistos = set()
@@ -5480,7 +5606,7 @@ def main(page: ft.Page):
                     "quiet": True,
                     "no_warnings": True,
                     "ignoreerrors": True,
-                    "nocheckcertificate": True,
+                    "nocheckcertificate": False,
                     "socket_timeout": 8,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -5620,7 +5746,7 @@ def main(page: ft.Page):
                 "quiet": True,
                 "no_warnings": True,
                 "ignoreerrors": True,
-                "nocheckcertificate": True,
+                "nocheckcertificate": False,
                 "socket_timeout": 6,
             }
             try:
@@ -5642,7 +5768,7 @@ def main(page: ft.Page):
             except Exception:
                 pass
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             for f in [pool.submit(_buscar_sets_artista, a) for a in candidatos]:
                 f.result()
 
@@ -5765,7 +5891,7 @@ def main(page: ft.Page):
                     "quiet": True,
                     "no_warnings": True,
                     "ignoreerrors": True,
-                    "nocheckcertificate": True,
+                    "nocheckcertificate": False,
                     "socket_timeout": 8,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
