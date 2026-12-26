@@ -26,6 +26,11 @@ import hashlib
 import base64
 import secrets
 
+deno_bin = os.path.join(os.path.expanduser("~"), ".deno", "bin")
+if os.path.isdir(deno_bin) and deno_bin not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = deno_bin + os.pathsep + os.environ.get("PATH", "")
+
+
 
 try:
     import certifi
@@ -88,10 +93,18 @@ def main(page: ft.Page):
         def warning(self, msg): pass
         def error(self, msg): pass
 
+    # clientes_yt_orden = [
+        # ['android_sdkless', 'default'],
+        # ['android_sdkless', 'web'],
+    # ]
+    
     clientes_yt_orden = [
-        ['android_sdkless', 'default'],
-        ['android_sdkless', 'web'],
+        ['ios'],
+        ['android'],
+        ['mweb', 'web_safari'],
     ]
+
+
 
 
 
@@ -363,18 +376,18 @@ def main(page: ft.Page):
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
 
             _comprobar_transicion_global(pos_ms)
-            if (
-                modo_video_yt
-                and esta_reproduciendo
-                and not cambiando_pista
-                and not en_transicion_global
-                and time.monotonic() >= ignorar_estados_hasta
-                and pos_ms > 5000
-                and pos_ms >= (slider_progreso.max - 500)
-            ):
+            # if (
+                # modo_video_yt
+                # and esta_reproduciendo
+                # and not cambiando_pista
+                # and not en_transicion_global
+                # and time.monotonic() >= ignorar_estados_hasta
+                # and pos_ms > 5000
+                # and pos_ms >= (slider_progreso.max - 500)
+            # ):
 
-                ignorar_estados_hasta = time.monotonic() + 2.5
-                page.run_task(siguiente_cancion, None, True)
+                # ignorar_estados_hasta = time.monotonic() + 2.5
+                # page.run_task(siguiente_cancion, None, True)
 
             ahora = time.monotonic()
             if esta_reproduciendo and (ahora - ultimo_guardado_pos) >= 3.0:
@@ -1396,8 +1409,9 @@ def main(page: ft.Page):
                         'extractor_retries': 3,
                         'extractor_args': {'youtube': {'player_client': clientes}},
                     }
-                    if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                    if not os.path.exists("/storage/emulated/0") and clientes[0] in ("mweb", "web", "web_safari"):
                         ydl_opts['cookiesfrombrowser'] = ('firefox',)
+
 
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1864,9 +1878,12 @@ def main(page: ft.Page):
                 with urllib.request.urlopen(req_dl, timeout=12, context=ctx) as r_dl, open(ruta_mp3, "wb") as f_out:
                     f_out.write(r_dl.read())
                 if os.path.isfile(ruta_mp3) and os.path.getsize(ruta_mp3) > 25000:
-                    tit = f"{(tr.get('user') or {}).get('name', '')} - {tr.get('title', termino_busqueda)}".strip(" -")
                     dur_ms = int((tr.get("duration") or 0) * 1000)
+                    if dur_ms < 110000:
+                        continue
+                    tit = f"{(tr.get('user') or {}).get('name', '')} - {tr.get('title', termino_busqueda)}".strip(" -")
                     return ruta_mp3, tit, dur_ms
+
         except Exception:
             pass
 
@@ -1899,12 +1916,303 @@ def main(page: ft.Page):
 
 
 
+    # def _descargar_a_cache_sync_impl(url_objetivo):
+        # ahora = time.monotonic()
+        # if url_objetivo in cache_streams_yt:
+            # src_cache, tit_cache, dur_cache, expira = cache_streams_yt[url_objetivo]
+            # ruta_real = os.path.join(raiz_assets, src_cache.lstrip("/")) if src_cache.startswith("/.stream_cache") else src_cache
+            # if ahora < expira and os.path.isfile(ruta_real) and os.path.getsize(ruta_real) > 10000:
+                # return src_cache, tit_cache, dur_cache
+
+        # carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
+        # os.makedirs(carpeta_cache, exist_ok=True)
+        # try:
+            # archivos_c = sorted(
+                # [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache) if os.path.isfile(os.path.join(carpeta_cache, f))],
+                # key=os.path.getmtime,
+            # )
+            # tamano_total = sum(os.path.getsize(f) for f in archivos_c)
+            # limite_bytes = 600 * 1024 * 1024
+            # while archivos_c and (tamano_total > limite_bytes or len(archivos_c) > 25):
+                # viejo = archivos_c.pop(0)
+                # tamano_total -= os.path.getsize(viejo)
+                # os.remove(viejo)
+        # except Exception:
+            # pass
+
+        # es_busqueda = url_objetivo.startswith("ytsearch")
+        # termino_limpio = re.sub(r"^ytsearch\d*:", "", url_objetivo).strip()
+        # consulta_real = f"ytsearch3:{termino_limpio} audio" if es_busqueda else url_objetivo
+
+        # info_descargada = None
+        # ydl_usado = None
+
+        # # 1. Priorizar descarga directa HTTP (sin fragmentos HLS) para máxima velocidad y compatibilidad Web/Android
+        # for clientes in list(clientes_yt_orden):
+            # if info_descargada:
+                # break
+            # opts = {
+                # "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best/b",
+                # "quiet": True,
+                # "no_warnings": True,
+                # "logger": _LoggerSilencioso(),
+                # "nocheckcertificate": False,
+                # "noplaylist": True,
+                # "continuedl": True,
+                # "overwrites": False,
+                # "file_access_retries": 3,
+                # "fragment_retries": 5,
+                # "concurrent_fragment_downloads": MAX_DESCARGAS_FRAGMENTOS,
+                # "ignoreerrors": True,
+                # "socket_timeout": 15,
+                # "retries": 3,
+                # "extractor_retries": 3,
+                # "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
+                # "extractor_args": {"youtube": {"player_client": clientes}},
+            # }
+
+            # try:
+                # with yt_dlp.YoutubeDL(opts) as ydl:
+                    # info = ydl.extract_info(consulta_real, download=False)
+                    # if info and "entries" in info:
+                        # entries = [e for e in (info.get("entries") or []) if e and (e.get("webpage_url") or e.get("url"))]
+                        # if " min)" not in termino_limpio:
+                            # normales = [e for e in entries if 45 <= (e.get("duration") or 180) <= 720]
+                            # if normales:
+                                # entries = normales + [e for e in entries if e not in normales]
+                        # for cand in entries[:3]:
+                            # u_cand = cand.get("webpage_url") or cand.get("url")
+                            # res_dl = ydl.extract_info(u_cand, download=True)
+                            # if res_dl:
+                                # info_descargada = res_dl
+                                # ydl_usado = ydl
+                                # break
+                    # elif info:
+                        # res_dl = ydl.extract_info(url_objetivo, download=True)
+                        # if res_dl:
+                            # info_descargada = res_dl
+                            # ydl_usado = ydl
+                # if info_descargada and clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                    # clientes_yt_orden.remove(clientes)
+                    # clientes_yt_orden.insert(0, clientes)
+            # except Exception:
+                # continue
+
+
+      
+
+        # # 2. Respaldo en SoundCloud verificando que coincida el título/artista
+        # if not info_descargada and es_busqueda and termino_limpio:
+            # palabras_clave = [p for p in re.findall(r"[a-z0-9]{3,}", termino_limpio.lower()) if p not in ("official", "audio", "video", "remix", "feat")]
+            # opts_sc = {
+                # "format": "bestaudio/best",
+                # "quiet": True,
+                # "no_warnings": True,
+                # "nocheckcertificate": False,
+                # "noplaylist": True,
+                # "continuedl": True,
+                # "overwrites": False,
+                # "file_access_retries": 3,
+                # "fragment_retries": 5,
+                # "ignoreerrors": True,
+                # "socket_timeout": 12,
+                # "retries": 2,
+                # "extractor_retries": 2,
+                # "outtmpl": os.path.join(carpeta_cache, "sc_%(id)s.%(ext)s"),
+            # }
+            # try:
+                # with yt_dlp.YoutubeDL(opts_sc) as ydl_sc:
+                    # info_sc = ydl_sc.extract_info(f"scsearch3:{termino_limpio}", download=False)
+                    # entries_sc = [e for e in ((info_sc or {}).get("entries") or []) if e and e.get("webpage_url")]
+                    # for cand_sc in entries_sc:
+                        # tit_sc = (cand_sc.get("title") or "").lower()
+                        # if palabras_clave and not any(p in tit_sc for p in palabras_clave[:2]):
+                            # continue
+                        # res_sc = ydl_sc.extract_info(cand_sc["webpage_url"], download=True)
+                        # if res_sc:
+                            # info_descargada = res_sc
+                            # ydl_usado = ydl_sc
+                            # break
+            # except Exception:
+                # pass
+
+        # if info_descargada and ydl_usado:
+            # ruta_local = ydl_usado.prepare_filename(info_descargada)
+            # if not os.path.isfile(ruta_local):
+                # vid_id = str(info_descargada.get("id") or "")
+                # for f in os.listdir(carpeta_cache):
+                    # if vid_id and vid_id in f and not f.endswith(".part"):
+                        # ruta_local = os.path.join(carpeta_cache, f)
+                        # break
+            # if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 10000:
+                # src_final = ruta_local if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_local)}"
+                # tit_final = info_descargada.get("title", "")
+                # dur_final = int((info_descargada.get("duration") or 0) * 1000)
+                # cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
+                # return src_final, tit_final, dur_final
+
+        # return None, "", 0
+   
+
+
+   
+    # def _descargar_a_cache_sync_impl(url_objetivo):
+        # ahora = time.monotonic()
+        # if url_objetivo in cache_streams_yt:
+            # src_cache, tit_cache, dur_cache, expira = cache_streams_yt[url_objetivo]
+            # es_local = not src_cache.startswith("http")
+            # ruta_real = os.path.join(raiz_assets, src_cache.lstrip("/")) if src_cache.startswith("/.stream_cache") else src_cache
+            # if ahora < expira and (not es_local or (os.path.isfile(ruta_real) and os.path.getsize(ruta_real) > 10000)):
+                # return src_cache, tit_cache, dur_cache
+
+        # carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
+        # os.makedirs(carpeta_cache, exist_ok=True)
+        # try:
+            # archivos_c = sorted(
+                # [os.path.join(carpeta_cache, f) for f in os.listdir(carpeta_cache) if os.path.isfile(os.path.join(carpeta_cache, f))],
+                # key=os.path.getmtime,
+            # )
+            # tamano_total = sum(os.path.getsize(f) for f in archivos_c)
+            # while archivos_c and (tamano_total > 600 * 1024 * 1024 or len(archivos_c) > 25):
+                # viejo = archivos_c.pop(0)
+                # tamano_total -= os.path.getsize(viejo)
+                # os.remove(viejo)
+        # except Exception:
+            # pass
+
+        # es_busqueda = url_objetivo.startswith("ytsearch")
+        # termino_limpio = re.sub(r"^ytsearch\d*:", "", url_objetivo).strip()
+        # consulta_real = f"ytsearch3:{termino_limpio} audio" if es_busqueda else url_objetivo
+
+        # info_descargada = None
+        # ydl_usado = None
+
+        # for clientes in list(clientes_yt_orden):
+            # if info_descargada:
+                # break
+            # opts = {
+                # "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best/b",
+                # "quiet": True,
+                # "no_warnings": True,
+                # "logger": _LoggerSilencioso(),
+                # "nocheckcertificate": False,
+                # "noplaylist": True,
+                # "continuedl": True,
+                # "overwrites": False,
+                # "file_access_retries": 3,
+                # "fragment_retries": 5,
+                # "concurrent_fragment_downloads": MAX_DESCARGAS_FRAGMENTOS,
+                # "ignoreerrors": True,
+                # "socket_timeout": 12,
+                # "retries": 3,
+                # "extractor_retries": 3,
+                # "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
+                # "extractor_args": {"youtube": {"player_client": clientes}},
+            # }
+
+            # try:
+                # with yt_dlp.YoutubeDL(opts) as ydl:
+                    # info = ydl.extract_info(consulta_real, download=False)
+                    # candidatos = []
+                    # if info and "entries" in info:
+                        # entries = [e for e in (info.get("entries") or []) if e and (e.get("webpage_url") or e.get("url") or e.get("id"))]
+                        # if " min)" not in termino_limpio:
+                            # normales = [e for e in entries if 45 <= (e.get("duration") or 180) <= 720]
+                            # entries = normales + [e for e in entries if e not in normales]
+                        # candidatos = entries[:3]
+                    # elif info:
+                        # candidatos = [info]
+
+                    # for cand in candidatos:
+                        # u_cand = cand.get("webpage_url") or cand.get("url")
+                        # if not u_cand and cand.get("id"):
+                            # u_cand = f"https://youtube.com{cand.get('id')}"
+                        # if not u_cand:
+                            # continue
+                        # res_dl = ydl.extract_info(u_cand, download=True)
+                        # if res_dl:
+                            # info_descargada = res_dl
+                            # ydl_usado = ydl
+                            # break
+
+                # if info_descargada and clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
+                    # clientes_yt_orden.remove(clientes)
+                    # clientes_yt_orden.insert(0, clientes)
+            # except Exception:
+                # continue
+
+        # # Respaldo automático en SoundCloud si YouTube falla
+        # if not info_descargada and es_busqueda and termino_limpio:
+            # palabras_clave = [p for p in re.findall(r"[a-z0-9]{3,}", termino_limpio.lower()) if p not in ("official", "audio", "video", "remix", "feat")]
+            # opts_sc = {
+                # "format": "bestaudio/best",
+                # "quiet": True,
+                # "no_warnings": True,
+                # "nocheckcertificate": False,
+                # "noplaylist": True,
+                # "ignoreerrors": True,
+                # "socket_timeout": 10,
+                # "outtmpl": os.path.join(carpeta_cache, "sc_%(id)s.%(ext)s"),
+            # }
+            # try:
+                # with yt_dlp.YoutubeDL(opts_sc) as ydl_sc:
+                    # info_sc = ydl_sc.extract_info(f"scsearch3:{termino_limpio}", download=False)
+                    # for cand_sc in ((info_sc or {}).get("entries") or []):
+                        # if not cand_sc or not cand_sc.get("webpage_url"):
+                            # continue
+                        # tit_sc = (cand_sc.get("title") or "").lower()
+                        # if palabras_clave and not any(p in tit_sc for p in palabras_clave[:2]):
+                            # continue
+                        # res_sc = ydl_sc.extract_info(cand_sc["webpage_url"], download=True)
+                        # if res_sc:
+                            # info_descargada = res_sc
+                            # ydl_usado = ydl_sc
+                            # break
+            # except Exception:
+                # pass
+
+        # if info_descargada and ydl_usado:
+            # ruta_local = ydl_usado.prepare_filename(info_descargada)
+            # if not os.path.isfile(ruta_local):
+                # vid_id = str(info_descargada.get("id") or "")
+                # for f in os.listdir(carpeta_cache):
+                    # if vid_id and vid_id in f and not f.endswith(".part"):
+                        # ruta_local = os.path.join(carpeta_cache, f)
+                        # break
+            # if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 10000:
+                # src_final = ruta_local if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_local)}"
+                # tit_final = info_descargada.get("title", "")
+                # dur_final = int((info_descargada.get("duration") or 0) * 1000)
+                # cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
+                # return src_final, tit_final, dur_final
+
+        # # Último respaldo público (Audius / Internet Archive)
+        # if es_busqueda and termino_limpio:
+            # ruta_resp, tit_resp, dur_resp = _descargar_audio_respaldo_publico(termino_limpio, carpeta_cache)
+            # if ruta_resp:
+                # src_final = ruta_resp if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_resp)}"
+                # cache_streams_yt[url_objetivo] = (src_final, tit_resp, dur_resp, time.monotonic() + 14400)
+                # return src_final, tit_resp, dur_resp
+
+        # return None, "", 0
+        
+
     def _descargar_a_cache_sync_impl(url_objetivo):
+        ruta_log_debug = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stream_debug.txt")
+
+        def _log_stream(txt):
+            try:
+                with open(ruta_log_debug, "a", encoding="utf-8") as fl:
+                    fl.write(f"[{time.strftime('%H:%M:%S')}] {txt}\n")
+                    fl.flush()
+            except Exception:
+                pass
+
         ahora = time.monotonic()
         if url_objetivo in cache_streams_yt:
             src_cache, tit_cache, dur_cache, expira = cache_streams_yt[url_objetivo]
             ruta_real = os.path.join(raiz_assets, src_cache.lstrip("/")) if src_cache.startswith("/.stream_cache") else src_cache
-            if ahora < expira and os.path.isfile(ruta_real) and os.path.getsize(ruta_real) > 10000:
+            if ahora < expira and os.path.isfile(ruta_real) and os.path.getsize(ruta_real) > 25000:
                 return src_cache, tit_cache, dur_cache
 
         carpeta_cache = os.path.join(raiz_assets, ".stream_cache")
@@ -1915,8 +2223,7 @@ def main(page: ft.Page):
                 key=os.path.getmtime,
             )
             tamano_total = sum(os.path.getsize(f) for f in archivos_c)
-            limite_bytes = 600 * 1024 * 1024
-            while archivos_c and (tamano_total > limite_bytes or len(archivos_c) > 25):
+            while archivos_c and (tamano_total > 600 * 1024 * 1024 or len(archivos_c) > 25):
                 viejo = archivos_c.pop(0)
                 tamano_total -= os.path.getsize(viejo)
                 os.remove(viejo)
@@ -1925,99 +2232,130 @@ def main(page: ft.Page):
 
         es_busqueda = url_objetivo.startswith("ytsearch")
         termino_limpio = re.sub(r"^ytsearch\d*:", "", url_objetivo).strip()
-        consulta_real = f"ytsearch3:{termino_limpio} audio" if es_busqueda else url_objetivo
+        es_sesion_larga = " min)" in termino_limpio
+        consulta_real = f"ytsearch5:{termino_limpio} audio" if es_busqueda else url_objetivo
+        yt_watch = urllib.parse.urlunsplit(("https", "www." + "youtube" + ".com", "/watch", "", "")) + "?v="
+
+        _log_stream(f"INICIO -> {termino_limpio}")
 
         info_descargada = None
         ydl_usado = None
 
-        # 1. Priorizar descarga directa HTTP (sin fragmentos HLS) para máxima velocidad y compatibilidad Web/Android
-        for clientes in list(clientes_yt_orden):
-            if info_descargada:
-                break
-            opts = {
-                "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio/best/b",
-                "quiet": True,
-                "no_warnings": True,
-                "logger": _LoggerSilencioso(),
-                "nocheckcertificate": False,
-                "noplaylist": True,
-                "continuedl": True,
-                "overwrites": False,
-                "file_access_retries": 3,
-                "fragment_retries": 5,
-                "concurrent_fragment_downloads": MAX_DESCARGAS_FRAGMENTOS,
-                "ignoreerrors": True,
-                "socket_timeout": 15,
-                "retries": 3,
-                "extractor_retries": 3,
-                "outtmpl": os.path.join(carpeta_cache, "%(id)s.%(ext)s"),
-                "extractor_args": {"youtube": {"player_client": clientes}},
-            }
+        intentos_yt = []
+        if not os.path.exists("/storage/emulated/0"):
+            intentos_yt.append({"cookies": True, "client": None})
+        intentos_yt.extend([
+            {"cookies": False, "client": ["android_vr"]},
+            {"cookies": False, "client": ["ios"]},
+        ])
+
+        import subprocess, shutil
+
+        ytdlp_bin = shutil.which("yt-dlp") or r"C:\Users\Arh\AppData\Local\Programs\Python\Python314\Scripts\yt-dlp.exe"
+        if not info_descargada:
+            plantilla_out = os.path.join(carpeta_cache, "%(id)s.%(ext)s")
+            env_sub = os.environ.copy()
+            deno_dir = os.path.join(os.path.expanduser("~"), ".deno", "bin")
+            if os.path.isdir(deno_dir):
+                env_sub["PATH"] = deno_dir + os.pathsep + env_sub.get("PATH", "")
+
+            cmd = [
+                ytdlp_bin,
+                "--remote-components", "ejs:github",
+                "-f", "bestaudio/best",
+                "--no-playlist",
+                "--print-json",
+                "-o", plantilla_out,
+                consulta_real if not es_busqueda else f"ytsearch1:{termino_limpio} audio",
+            ]
+            if not os.path.exists("/storage/emulated/0"):
+                cmd.extend(["--cookies-from-browser", "firefox"])
 
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(consulta_real, download=False)
-                    if info and "entries" in info:
-                        entries = [e for e in (info.get("entries") or []) if e and (e.get("webpage_url") or e.get("url"))]
-                        if " min)" not in termino_limpio:
-                            normales = [e for e in entries if 45 <= (e.get("duration") or 180) <= 720]
-                            if normales:
-                                entries = normales + [e for e in entries if e not in normales]
-                        for cand in entries[:3]:
-                            u_cand = cand.get("webpage_url") or cand.get("url")
-                            res_dl = ydl.extract_info(u_cand, download=True)
-                            if res_dl:
-                                info_descargada = res_dl
-                                ydl_usado = ydl
-                                break
-                    elif info:
-                        res_dl = ydl.extract_info(url_objetivo, download=True)
-                        if res_dl:
-                            info_descargada = res_dl
-                            ydl_usado = ydl
-                if info_descargada and clientes in clientes_yt_orden and clientes_yt_orden[0] != clientes:
-                    clientes_yt_orden.remove(clientes)
-                    clientes_yt_orden.insert(0, clientes)
-            except Exception:
-                continue
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35, env=env_sub)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    linea_json = [l for l in proc.stdout.splitlines() if l.strip().startswith("{")][-1]
+                    info_descargada = json.loads(linea_json)
+                    vid_id = str(info_descargada.get("id") or "")
+                    ruta_encontrada = ""
+                    for f in os.listdir(carpeta_cache):
+                        if vid_id and vid_id in f and not f.endswith(".part"):
+                            ruta_encontrada = os.path.join(carpeta_cache, f)
+                            break
+                    if ruta_encontrada and os.path.isfile(ruta_encontrada):
+                        _log_stream(f"OK YT CLI -> {termino_limpio} | dur={info_descargada.get('duration')}s | bytes={os.path.getsize(ruta_encontrada)}")
+                        class _YdlDummy:
+                            def prepare_filename(self, d):
+                                return ruta_encontrada
+                        ydl_usado = _YdlDummy()
+                    else:
+                        info_descargada = None
+                        _log_stream(f"FAIL YT CLI NO FILE -> {termino_limpio}")
+                else:
+                    err_lines = [l for l in (proc.stderr or "").splitlines() if "ERROR:" in l or "WARNING:" in l]
+                    _log_stream(f"FAIL YT CLI -> {termino_limpio} | {' | '.join(err_lines[-3:])[:220]}")
+            except Exception as err_sub:
+                _log_stream(f"FAIL YT SUB -> {termino_limpio} | {err_sub}")
 
 
-      
 
-        # 2. Respaldo en SoundCloud verificando que coincida el título/artista
+
+
+
+
         if not info_descargada and es_busqueda and termino_limpio:
-            palabras_clave = [p for p in re.findall(r"[a-z0-9]{3,}", termino_limpio.lower()) if p not in ("official", "audio", "video", "remix", "feat")]
+            palabras_clave = [
+                p for p in re.findall(r"[a-z0-9]{3,}", termino_limpio.lower())
+                if p not in ("official", "audio", "video", "remix", "feat")
+            ]
             opts_sc = {
-                "format": "bestaudio/best",
+                "format": "bestaudio[protocol^=http]/bestaudio/best",
                 "quiet": True,
                 "no_warnings": True,
                 "nocheckcertificate": False,
                 "noplaylist": True,
-                "continuedl": True,
-                "overwrites": False,
-                "file_access_retries": 3,
-                "fragment_retries": 5,
                 "ignoreerrors": True,
                 "socket_timeout": 12,
-                "retries": 2,
-                "extractor_retries": 2,
                 "outtmpl": os.path.join(carpeta_cache, "sc_%(id)s.%(ext)s"),
             }
+
+
+
             try:
                 with yt_dlp.YoutubeDL(opts_sc) as ydl_sc:
-                    info_sc = ydl_sc.extract_info(f"scsearch3:{termino_limpio}", download=False)
-                    entries_sc = [e for e in ((info_sc or {}).get("entries") or []) if e and e.get("webpage_url")]
-                    for cand_sc in entries_sc:
+                    info_sc = ydl_sc.extract_info(f"scsearch5:{termino_limpio}", download=False)
+                    for cand_sc in ((info_sc or {}).get("entries") or []):
+                        if not cand_sc or not cand_sc.get("webpage_url"):
+                            continue
+                        if (cand_sc.get("duration") or 0) < 110:
+                            continue
                         tit_sc = (cand_sc.get("title") or "").lower()
                         if palabras_clave and not any(p in tit_sc for p in palabras_clave[:2]):
                             continue
+
                         res_sc = ydl_sc.extract_info(cand_sc["webpage_url"], download=True)
-                        if res_sc:
-                            info_descargada = res_sc
-                            ydl_usado = ydl_sc
-                            break
-            except Exception:
-                pass
+                        if not res_sc:
+                            continue
+
+                        url_stream_sc = str(res_sc.get("url") or "")
+                        ruta_sc = ydl_sc.prepare_filename(res_sc)
+                        tamano_ok = os.path.isfile(ruta_sc) and os.path.getsize(ruta_sc) > 1_500_000
+
+                        if "/preview/" in url_stream_sc or not tamano_ok:
+                            _log_stream(f"SKIP SC PREVIEW -> {termino_limpio} | bytes={os.path.getsize(ruta_sc) if os.path.isfile(ruta_sc) else 0}")
+                            if os.path.isfile(ruta_sc):
+                                try:
+                                    os.remove(ruta_sc)
+                                except Exception:
+                                    pass
+                            continue
+
+                        _log_stream(f"OK SC -> {termino_limpio} | bytes={os.path.getsize(ruta_sc)}")
+                        info_descargada = res_sc
+                        ydl_usado = ydl_sc
+                        break
+            except Exception as err_sc:
+                _log_stream(f"FAIL SC -> {termino_limpio} | {str(err_sc)[:120]}")
 
         if info_descargada and ydl_usado:
             ruta_local = ydl_usado.prepare_filename(info_descargada)
@@ -2027,14 +2365,28 @@ def main(page: ft.Page):
                     if vid_id and vid_id in f and not f.endswith(".part"):
                         ruta_local = os.path.join(carpeta_cache, f)
                         break
-            if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 10000:
+            if os.path.isfile(ruta_local) and os.path.getsize(ruta_local) > 450000:
                 src_final = ruta_local if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_local)}"
                 tit_final = info_descargada.get("title", "")
                 dur_final = int((info_descargada.get("duration") or 0) * 1000)
                 cache_streams_yt[url_objetivo] = (src_final, tit_final, dur_final, time.monotonic() + 14400)
                 return src_final, tit_final, dur_final
 
+        if es_busqueda and termino_limpio:
+            ruta_resp, tit_resp, dur_resp = _descargar_audio_respaldo_publico(termino_limpio, carpeta_cache)
+            if ruta_resp:
+                _log_stream(f"OK PUBLICO -> {termino_limpio} | bytes={os.path.getsize(ruta_resp)}")
+                src_final = ruta_resp if os.path.exists("/storage/emulated/0") else f"/.stream_cache/{os.path.basename(ruta_resp)}"
+                cache_streams_yt[url_objetivo] = (src_final, tit_resp, dur_resp, time.monotonic() + 14400)
+                return src_final, tit_resp, dur_resp
+
+        _log_stream(f"ERROR TOTAL -> {termino_limpio}")
         return None, "", 0
+
+
+
+
+
 
     def _descargar_a_cache_sync(url_objetivo):
         # Single-flight por URL: reproducción y precarga comparten el mismo trabajo.
@@ -2091,40 +2443,63 @@ def main(page: ft.Page):
 
 
 
+    # async def precargar_siguiente_yt(token_esperado=None):
+        # if token_esperado is None:
+            # token_esperado = token_cola_stream
+        # if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
+            # return
+        # total = len(videos_yt_actuales)
+        # es_sesion_larga = (
+            # 0 <= indice_video_yt < total
+            # and " min)" in videos_yt_actuales[indice_video_yt][1]
+        # )
+        # max_salto = 2 if es_sesion_larga else 3
+        # indices_siguientes = []
+        # for salto in range(1, max_salto):
+            # if total > salto:
+                # idx = (indice_video_yt + salto) % total
+                # if idx not in indices_siguientes:
+                    # indices_siguientes.append(idx)
+
+        # async def _precargar_con_limite(url_pista):
+            # if token_esperado != token_cola_stream:
+                # return
+            # async with semaforo_precarga:
+                # if token_esperado != token_cola_stream:
+                    # return
+                # await obtener_archivo_cache_yt(url_pista)
+                # if token_esperado == token_cola_stream:
+                    # await _sincronizar_playlist_stream_nativa(token_esperado)
+
+        # tareas = [
+            # _precargar_con_limite(videos_yt_actuales[idx][0])
+            # for idx in indices_siguientes
+        # ]
+        # if tareas:
+            # await asyncio.gather(*tareas, return_exceptions=True)
+            
+    semaforo_precarga = asyncio.Semaphore(1)
+
     async def precargar_siguiente_yt(token_esperado=None):
         if token_esperado is None:
             token_esperado = token_cola_stream
         if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
             return
         total = len(videos_yt_actuales)
-        es_sesion_larga = (
-            0 <= indice_video_yt < total
-            and " min)" in videos_yt_actuales[indice_video_yt][1]
-        )
-        max_salto = 2 if es_sesion_larga else 3
-        indices_siguientes = []
-        for salto in range(1, max_salto):
-            if total > salto:
-                idx = (indice_video_yt + salto) % total
-                if idx not in indices_siguientes:
-                    indices_siguientes.append(idx)
+        idx_sig = (indice_video_yt + 1) % total
+        url_pista = videos_yt_actuales[idx_sig][0]
 
-        async def _precargar_con_limite(url_pista):
+        await asyncio.sleep(1.5)
+        if token_esperado != token_cola_stream:
+            return
+        async with semaforo_precarga:
             if token_esperado != token_cola_stream:
                 return
-            async with semaforo_precarga:
-                if token_esperado != token_cola_stream:
-                    return
-                await obtener_archivo_cache_yt(url_pista)
-                if token_esperado == token_cola_stream:
-                    await _sincronizar_playlist_stream_nativa(token_esperado)
+            await obtener_archivo_cache_yt(url_pista)
+            if token_esperado == token_cola_stream:
+                await _sincronizar_playlist_stream_nativa(token_esperado)
 
-        tareas = [
-            _precargar_con_limite(videos_yt_actuales[idx][0])
-            for idx in indices_siguientes
-        ]
-        if tareas:
-            await asyncio.gather(*tareas, return_exceptions=True)
+
 
 
             
@@ -4440,8 +4815,9 @@ def main(page: ft.Page):
                             "retries": 3,
                             "extractor_args": {"youtube": {"player_client": clientes}},
                         }
-                        if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                        if not os.path.exists("/storage/emulated/0") and clientes[0] in ("mweb", "web", "web_safari"):
                             ydl_opts['cookiesfrombrowser'] = ('firefox',)
+
                         try:
                             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                                 info = ydl.extract_info(yt_query, download=True)
@@ -4606,8 +4982,9 @@ def main(page: ft.Page):
                             "retries": 3,
                             "extractor_args": {"youtube": {"player_client": clientes}},
                         }
-                        if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                        if not os.path.exists("/storage/emulated/0") and clientes[0] in ("mweb", "web", "web_safari"):
                             ydl_opts['cookiesfrombrowser'] = ('firefox',)
+
                         try:
                             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                                 info = ydl.extract_info(yt_query, download=True)
@@ -5130,7 +5507,18 @@ def main(page: ft.Page):
 
 
     async def _cargar_portadas_artistas_bg(artistas_lista):
-        pendientes = [a for a in artistas_lista if a.lower() not in caratulas_artistas_cache]
+        djs_club = [
+            "Keinemusik",
+            "Anyma",
+            "Ben Böhmer",
+            "Sébastien Léger",
+            "Miss Monique",
+            "John Summit",
+            "Charlotte de Witte",
+        ]
+        todos = list(dict.fromkeys(list(artistas_lista) + djs_club))
+        pendientes = [a for a in todos if a.lower() not in caratulas_artistas_cache]
+
         if not pendientes:
             return
 
@@ -5331,8 +5719,9 @@ def main(page: ft.Page):
                             "retries": 3,
                             "extractor_args": {"youtube": {"player_client": clientes}},
                         }
-                        if not os.path.exists("/storage/emulated/0") and clientes[0] == 'android_sdkless':
+                        if not os.path.exists("/storage/emulated/0") and clientes[0] in ("mweb", "web", "web_safari"):
                             ydl_opts['cookiesfrombrowser'] = ('firefox',)
+
                         try:
                             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                                 info = ydl.extract_info(yt_query, download=True)
@@ -5408,55 +5797,56 @@ def main(page: ft.Page):
             page.update()
 
 
-    def _crear_tarjeta_cuadrada_spotify(titulo, subtitulo, color_acento, icono_fallback, on_play, on_download, cover_url=None, etiqueta_badge="MIX"):
+    def _crear_tarjeta_cuadrada_spotify(titulo, subtitulo, color_acento, icono_fallback, on_play, on_download, cover_url=None, etiqueta_badge="MIX", colores_gradiente=None):
+        grad_colors = colores_gradiente or [color_acento, "#1E1E2E", "#0B0B0F"]
         portada = ft.Container(
-            width=148,
-            height=148,
-            border_radius=10,
+            width=154,
+            height=154,
+            border_radius=12,
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-            bgcolor=color_acento,
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.25, ft.Colors.WHITE)),
+            shadow=ft.BoxShadow(blur_radius=12, color=ft.Colors.with_opacity(0.45, color_acento)),
             content=ft.Stack([
-                ft.Image(src=cover_url, width=148, height=148, fit=ft.BoxFit.COVER)
+                ft.Image(src=cover_url, width=154, height=154, fit=ft.BoxFit.COVER)
                 if cover_url
                 else ft.Container(
                     alignment=ft.Alignment.CENTER,
                     gradient=ft.LinearGradient(
                         begin=ft.Alignment.TOP_LEFT,
                         end=ft.Alignment.BOTTOM_RIGHT,
-                        colors=[color_acento, "#1A1A2E", "#0F0F0F"],
-                        stops=[0.0, 0.55, 1.0],
+                        colors=grad_colors,
                     ),
-                    content=ft.Icon(icono_fallback, size=56, color=ft.Colors.WHITE_70),
-                ),
-
-                ft.Container(
-                    left=0,
-                    right=0,
-                    bottom=0,
-                    height=4,
-                    bgcolor=color_acento,
+                    content=ft.Icon(icono_fallback, size=60, color=ft.Colors.with_opacity(0.85, ft.Colors.WHITE)),
                 ),
                 ft.Container(
-                    left=8,
-                    top=8,
-                    padding=ft.Padding.symmetric(horizontal=6, vertical=2),
-                    border_radius=4,
+                    left=0, right=0, bottom=0, height=55,
+                    gradient=ft.LinearGradient(
+                        begin=ft.Alignment.TOP_CENTER,
+                        end=ft.Alignment.BOTTOM_CENTER,
+                        colors=[ft.Colors.TRANSPARENT, ft.Colors.BLACK_87],
+                    ),
+                ),
+                ft.Container(
+                    left=8, top=8,
+                    padding=ft.Padding.symmetric(horizontal=7, vertical=3),
+                    border_radius=6,
                     bgcolor=ft.Colors.BLACK_54,
-                    content=ft.Text(etiqueta_badge, size=9, weight=ft.FontWeight.W_900, color=ft.Colors.WHITE),
+                    border=ft.Border.all(1, ft.Colors.with_opacity(0.3, color_acento)),
+                    content=ft.Text(etiqueta_badge, size=9, weight=ft.FontWeight.W_900, color=color_acento),
                 ),
                 ft.Container(
-                    right=6,
-                    bottom=8,
-                    width=36,
-                    height=36,
-                    border_radius=18,
+                    right=8, bottom=8,
+                    width=38, height=38,
+                    border_radius=19,
                     bgcolor=ft.Colors.GREEN_500,
                     alignment=ft.Alignment.CENTER,
-                    shadow=ft.BoxShadow(blur_radius=8, color=ft.Colors.BLACK_87),
-                    content=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.BLACK, size=24),
+                    shadow=ft.BoxShadow(blur_radius=10, color=ft.Colors.BLACK_87),
+                    content=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.BLACK, size=26),
                 ),
             ]),
         )
+        # Mantén el return ft.Container(width=154, ...) igual que el original cambiando 148 por 154
+
 
 
         return ft.Container(
@@ -5959,7 +6349,7 @@ def main(page: ft.Page):
         lista_sugerencias_ui.controls.clear()
         artistas_top = _extraer_artistas_favoritos()
 
-        if cargar_covers and artistas_top:
+        if cargar_covers:
             page.run_task(_cargar_portadas_artistas_bg, artistas_top)
 
         pistas_historial = [
@@ -6197,6 +6587,43 @@ def main(page: ft.Page):
             mood_sub = "Hard Techno, Peak Time y bajos oscuros"
             mood_artistas = ["Winson", "Charlotte de Witte", "Amelie Lens", "I Hate Models"]
             mood_color = ft.Colors.DEEP_PURPLE_500
+            
+        generos_electronicos = [
+            ("Afro House", "Keinemusik, Black Coffee, Hugel, Moojo", ft.Colors.AMBER_400, ["#D97706", "#78350F", "#090D16"], ft.Icons.WB_TWILIGHT_ROUNDED, ["Keinemusik", "Black Coffee", "Hugel", "Francis Mercier"]),
+            ("Melodic Techno", "Anyma, Tale Of Us, ARTBAT, Massano", ft.Colors.CYAN_400, ["#0891B2", "#1E1B4B", "#090D16"], ft.Icons.AUTO_AWESOME_ROUNDED, ["Anyma", "ARTBAT", "Massano", "Stephan Bodzin"]),
+            ("Deep House", "Ben Böhmer, Nora En Pure, Lane 8, Tinlicker", ft.Colors.TEAL_400, ["#0D9488", "#134E4A", "#090D16"], ft.Icons.WATER_ROUNDED, ["Ben Böhmer", "Nora En Pure", "Lane 8", "Tinlicker"]),
+            ("Organic House", "Sébastien Léger, Tim Green, Bedouin, Roy Rosenfeld", ft.Colors.LIGHT_GREEN_400, ["#65A30D", "#365314", "#090D16"], ft.Icons.SPA_ROUNDED, ["Sébastien Léger", "Tim Green", "Bedouin", "Roy Rosenfeld"]),
+            ("Progressive House", "Eric Prydz, Hernan Cattaneo, Miss Monique, Guy J", ft.Colors.INDIGO_400, ["#4F46E5", "#311042", "#090D16"], ft.Icons.WAVES_ROUNDED, ["Eric Prydz", "Miss Monique", "Hernan Cattaneo", "Guy J"]),
+            ("Tech House", "Fisher, John Summit, Dom Dolla, Mau P", ft.Colors.ORANGE_400, ["#EA580C", "#7C2D12", "#090D16"], ft.Icons.SPEAKER_ROUNDED, ["Fisher", "John Summit", "Dom Dolla", "Mau P"]),
+            ("Hard Techno", "Charlotte de Witte, Amelie Lens, I Hate Models, Nico Moreno", ft.Colors.RED_500, ["#DC2626", "#450A0A", "#090D16"], ft.Icons.BOLT_ROUNDED, ["Charlotte de Witte", "Amelie Lens", "I Hate Models", "Nico Moreno"]),
+        ]
+
+        tarjetas_generos_club = [
+            _crear_tarjeta_cuadrada_spotify(
+                nombre_g,
+                desc_g,
+                color_g,
+                icono_g,
+                lambda _, arts=arts_g, tit=f"Mix {nombre_g}": page.run_task(reproducir_mix_sugerido, arts, tit),
+                lambda _, arts=arts_g, tit=f"Mix {nombre_g}": page.run_task(descargar_mix_sugerido, arts, tit),
+                cover_url=caratulas_artistas_cache.get(arts_g[0].lower()),
+                etiqueta_badge=nombre_g.upper(),
+                colores_gradiente=grad_g,
+            )
+            for nombre_g, desc_g, color_g, grad_g, icono_g, arts_g in generos_electronicos
+        ]
+
+        lista_sugerencias_ui.controls.append(
+            ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text("Especial Electrónica & Club", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                    ft.Row(scroll=ft.ScrollMode.AUTO, spacing=12, controls=tarjetas_generos_club),
+                ],
+            )
+        )
+            
+            
 
         tarjetas_descubrimiento = [
             _crear_tarjeta_cuadrada_spotify(
