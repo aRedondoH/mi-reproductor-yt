@@ -16,6 +16,10 @@ import flet_permission_handler as fph
 import flet_notifications as ftn  
 import asyncio
 import math
+import operator
+import shutil
+import subprocess
+from array import array
 import urllib.parse
 import urllib.request
 import ssl
@@ -823,6 +827,13 @@ def main(page: ft.Page):
             cambiando_pista = True
             ignorar_estados_hasta = time.monotonic() + 1.2
             ruta_completa = _ruta_media(nombre)
+            if page.web:
+                seg = await asyncio.to_thread(_duracion_real, os.path.join(ruta_actual, nombre))
+                if mi_token != token_reproduccion:
+                    return
+                if seg > 1:
+                    _fijar_duracion(int(seg * 1000))
+                    slider_progreso.max = int(seg * 1000)
             if page.web and not os.environ.get("SPACE_ID"):
                 ruta_completa = _url_archivo(os.path.join(ruta_actual, nombre))
 
@@ -1957,6 +1968,12 @@ def main(page: ft.Page):
         duracion = max(2, min(20, int(segundos_transicion)))
         restante_s = max(0.0, (slider_progreso.max - pos_ms) / 1000.0) / (1.0 + pitch_porcentaje / 100.0)
 
+        if modo_dj and not modo_video_yt and restante_s <= duracion + 30:
+            clave_dj = _clave(canciones_locales[indice_actual]) if 0 <= indice_actual < len(canciones_locales) else None
+            if clave_dj and clave_dj not in pendientes_dj:
+                pendientes_dj.add(clave_dj)
+                page.run_thread(_preparar_dj)
+
         # Buscar con antelación el enlace de la siguiente en streaming
         if modo_video_yt and videos_yt_actuales and not modo_aleatorio and restante_s <= duracion + 20:
             sig = videos_yt_actuales[(indice_video_yt + 1) % len(videos_yt_actuales)][0]
@@ -1978,6 +1995,72 @@ def main(page: ft.Page):
             transicion_programada = True
             page.run_task(_ejecutar_transicion_global_pista)
 
+    modo_dj = False
+    analisis_dj = {}      # (ruta, final) -> (bpm, instante de un golpe en s)
+    pendientes_dj = set()
+
+    def _duracion_real(ruta):
+        try:
+            import mutagen
+            return float(mutagen.File(ruta).info.length)
+        except Exception:
+            return 0.0
+
+    def _analizar_ritmo(ruta, final):
+        """Tempo y posición del compás de 40 s (inicio o final). Necesita ffmpeg."""
+        if (ruta, final) in analisis_dj:
+            return analisis_dj[(ruta, final)]
+        orden = ["ffmpeg", "-v", "quiet"] + (["-sseof", "-40"] if final else [])
+        orden += ["-i", ruta, "-t", "40", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+        try:
+            crudo = subprocess.run(orden, capture_output=True, timeout=30).stdout
+            muestras = array("h", crudo[: len(crudo) // 2 * 2])
+            energia = [sum(map(abs, muestras[i:i + 80])) for i in range(0, len(muestras) - 80, 80)]
+            golpes = [max(0, b - a) for a, b in zip(energia, energia[1:])]
+            if len(golpes) < 800 or not any(golpes):
+                return None
+            puntos = {l: sum(map(operator.mul, golpes, golpes[l:])) / (len(golpes) - l) for l in range(32, 102)}
+            lag = max(range(33, 101), key=puntos.get)
+            # Evitar quedarse en la mitad del tempo: preferir el pulso corto si es casi igual de fuerte
+            mitad = max((m for m in (lag // 2 - 1, lag // 2, lag // 2 + 1) if 33 <= m <= 100), key=puntos.get, default=None)
+            if mitad and puntos[mitad] >= 0.8 * puntos[lag]:
+                lag = mitad
+            a, b, c = puntos[lag - 1], puntos[lag], puntos[lag + 1]
+            if a - 2 * b + c:
+                lag += 0.5 * (a - c) / (a - 2 * b + c)
+            fase = max(range(int(lag)), key=lambda f: sum(golpes[int(f + k * lag)] for k in range(int((len(golpes) - f - 1) / lag))))
+            desfase = max(0.0, _duracion_real(ruta) - len(muestras) / 8000) if final else 0.0
+            res = (6000.0 / lag, desfase + (fase + 1) * 0.01)
+        except Exception:
+            return None
+        analisis_dj[(ruta, final)] = res
+        return res
+
+    def _preparar_dj():
+        """Decide cuál es la siguiente canción local y analiza las dos."""
+        if not (0 <= indice_actual < len(canciones_locales)):
+            return
+        actual = canciones_locales[indice_actual]
+        if not cola_usuario:
+            activos = _indices_activos()
+            if modo_aleatorio:
+                libres = [i for i in activos if i != indice_actual and canciones_locales[i] not in sonadas]
+                if not libres:
+                    return
+                cola_usuario.append(canciones_locales[random.choice(libres)])
+                siguiente = cola_usuario[0]
+            else:
+                despues = [i for i in activos if i > indice_actual]
+                siguiente = canciones_locales[despues[0] if despues else activos[0]]
+        else:
+            siguiente = cola_usuario[0]
+        _analizar_ritmo(_clave(actual), True)
+        _analizar_ritmo(_clave(siguiente), False)
+
+    async def _posicion_s(reproductor):
+        p = await reproductor.get_current_position()
+        return (p.in_milliseconds if hasattr(p, "in_milliseconds") else int(p or 0)) / 1000.0
+
     def _anotar_posicion(ms):
         nonlocal pos_activa_ms
         pos_activa_ms = ms
@@ -1994,7 +2077,11 @@ def main(page: ft.Page):
         ignorar_estados_hasta = time.monotonic() + float(segundos_transicion) + 8.0
         duracion = max(2.0, min(20.0, float(segundos_transicion)))
         factor = 1.0 + pitch_porcentaje / 100.0
+        slider_progreso_max_saliente = slider_progreso.max
         cola = None
+        ratio, ritmo_sale, ritmo_entra = 1.0, None, None
+        es_local = not modo_video_yt and 0 <= indice_actual < len(canciones_locales)
+        ruta_sale = _clave(canciones_locales[indice_actual]) if es_local else None
         try:
             if video_player:
                 # Android: la canción que se va continúa en el reproductor de apoyo
@@ -2037,13 +2124,43 @@ def main(page: ft.Page):
             while not video_player and pos_activa_ms <= 0 and time.monotonic() < limite:
                 await asyncio.sleep(0.05)
 
+            if modo_dj and cola and not video_player:
+                if es_local and not modo_video_yt and 0 <= indice_actual < len(canciones_locales):
+                    ritmo_sale = analisis_dj.get((ruta_sale, True))
+                    ritmo_entra = analisis_dj.get((_clave(canciones_locales[indice_actual]), False))
+                if ritmo_sale and ritmo_entra:
+                    # Igualar tempos (admite mitad o doble) con un ajuste máximo del 8 %
+                    r = ritmo_sale[0] / ritmo_entra[0]
+                    r = min((r, r * 2, r / 2), key=lambda v: abs(v - 1))
+                    if abs(r - 1) <= 0.08:
+                        ratio = r
+                        audio_player.playback_rate = factor * ratio
+                        audio_player.update()
+                        pulso = 60.0 / (ritmo_sale[0] * factor)
+                        duracion = max(8, round(duracion / pulso / 4) * 4) * pulso
+                        try:  # cuadrar los golpes mientras la nueva aún está muda
+                            for _ in range(2):
+                                await asyncio.sleep(0.15)
+                                sale, entra = await _posicion_s(cola), await _posicion_s(audio_player)
+                                periodo = 60.0 / ritmo_entra[0]
+                                dif = ((sale - ritmo_sale[1]) * ritmo_sale[0] / 60 - (entra - ritmo_entra[1]) / periodo + 0.5) % 1 - 0.5
+                                await audio_player.seek(ft.Duration(milliseconds=max(0, int((entra + dif * periodo) * 1000))))
+                        except Exception:
+                            pass
+                restante = (slider_progreso_max_saliente - await _posicion_s(cola) * 1000) / 1000.0 / factor
+                duracion = max(2.0, min(duracion, restante - 0.2))
+
             inicio = time.monotonic()
             while transicion_activa and esta_reproduciendo and mi_token == token_reproduccion:
                 x = min(1.0, (time.monotonic() - inicio) / duracion)
                 # Potencia constante: el volumen conjunto se percibe estable
-                _aplicar_ganancia(math.sin(x * math.pi / 2))
+                sube, baja = x, x
+                if modo_dj:
+                    # Como en una mesa: entra pronto, conviven y la otra sale al final
+                    sube, baja = min(1.0, x / 0.6), max(0.0, (x - 0.4) / 0.6)
+                _aplicar_ganancia(math.sin(sube * math.pi / 2))
                 if cola:
-                    cola.volume = round(math.cos(x * math.pi / 2), 3)
+                    cola.volume = round(math.cos(baja * math.pi / 2), 3)
                     cola.update()
                 if x >= 1.0:
                     break
@@ -2058,6 +2175,16 @@ def main(page: ft.Page):
                     pass
             saliente = None
             _aplicar_ganancia(1.0)
+            if ratio != 1.0:
+                # Devolver poco a poco la nueva canción a su velocidad
+                for paso in range(1, 25):
+                    if not esta_reproduciendo or token_reproduccion != mi_token:
+                        break
+                    audio_player.playback_rate = factor * (ratio + (1 - ratio) * paso / 24)
+                    audio_player.update()
+                    await asyncio.sleep(0.25)
+                audio_player.playback_rate = factor
+                audio_player.update()
             ignorar_estados_hasta = time.monotonic() + 1.0
             en_transicion_global = False
             transicion_programada = False
@@ -8339,6 +8466,20 @@ def main(page: ft.Page):
         on_click=cambiar_modo_sonido,
     )
 
+    txt_dj = ft.Text("TRANSICIÓN DJ: NO", size=12)
+
+    def cambiar_dj(e=None):
+        nonlocal modo_dj, transicion_activa
+        modo_dj = not modo_dj
+        pendientes_dj.clear()
+        if modo_dj and not transicion_activa:
+            transicion_activa = switch_transicion.value = True
+        aviso = " (sin ffmpeg no iguala ritmos)" if modo_dj and not shutil.which("ffmpeg") else ""
+        txt_dj.value = f"TRANSICIÓN DJ: {'SÍ' if modo_dj else 'NO'}{aviso}"
+        page.update()
+
+    btn_dj = ft.TextButton(content=txt_dj, visible=bool(page.web), on_click=cambiar_dj)
+
     control_pitch_dj = ft.Container(
         padding=ft.Padding.symmetric(horizontal=10, vertical=4),
         bgcolor=ft.Colors.GREY_900,
@@ -8370,6 +8511,7 @@ def main(page: ft.Page):
                 ),
                 slider_pitch,
                 btn_modo_sonido,
+                btn_dj,
             ],
         ),
     )
