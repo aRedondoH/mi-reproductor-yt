@@ -98,10 +98,17 @@ def main(page: ft.Page):
         # ['android_sdkless', 'web'],
     # ]
     
+    # clientes_yt_orden = [
+        # ['ios'],
+        # ['android'],
+        # ['mweb', 'web_safari'],
+    # ]
     clientes_yt_orden = [
+        ['android_vr'],
+        ['tv'],
         ['ios'],
         ['android'],
-        ['mweb', 'web_safari'],
+        ['web'],
     ]
 
 
@@ -1387,7 +1394,7 @@ def main(page: ft.Page):
 
                 for clientes in list(clientes_yt_orden):
                     ydl_opts = {
-                        'format': 'bestaudio[ext=m4a]/bestaudio/best/b',
+                        'format': 'bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best/b',
                         'noplaylist': True,
                         'outtmpl': {
                             'default': os.path.join(carpeta_destino, '%(title)s [%(id)s].%(ext)s'),
@@ -4801,7 +4808,7 @@ def main(page: ft.Page):
 
                     for clientes in list(clientes_yt_orden):
                         ydl_opts = {
-                            "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                            "format": "bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best/b",
                             "noplaylist": True,
                             "outtmpl": {
                                 "default": os.path.join(ruta_actual, "%(title)s.%(ext)s"),
@@ -4968,7 +4975,7 @@ def main(page: ft.Page):
 
                     for clientes in list(clientes_yt_orden):
                         ydl_opts = {
-                            "format": "bestaudio[ext=m4a]/bestaudio/best/b",
+                            "format": "bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best/b",
                             "noplaylist": True,
                             "outtmpl": {
                                 "default": os.path.join(carpeta_destino, "%(title)s.%(ext)s"),
