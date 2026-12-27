@@ -15,6 +15,7 @@ import flet_audio as fta
 import flet_permission_handler as fph
 import flet_notifications as ftn  
 import asyncio
+import math
 import urllib.parse
 import urllib.request
 import ssl
@@ -74,9 +75,11 @@ def main(page: ft.Page):
     page.title = "AR Player"
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
     page.theme_mode = ft.ThemeMode.DARK
+    page.bgcolor = "#121212"
+    page.theme = page.dark_theme = ft.Theme(color_scheme_seed="#1DB954")
     page.padding = 0
     
-    if page.web:
+    if page.web and os.environ.get("SPACE_ID"):
         sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(getattr(page, "session_id", "") or secrets.token_hex(8)))
         raiz_sesion = os.path.join(raiz_assets, "sesiones", sid)
         os.makedirs(raiz_sesion, exist_ok=True)
@@ -104,6 +107,7 @@ def main(page: ft.Page):
         # ['mweb', 'web_safari'],
     # ]
     clientes_yt_orden = [
+        ['default'],          # los que yt-dlp mantiene al día
         ['android_vr'],
         ['tv'],
         ['ios'],
@@ -306,6 +310,11 @@ def main(page: ft.Page):
                 video_player.update()
             lbl_ruta_actual.value = formatear_ruta_corta(ruta_actual)
             page.run_task(prefs.set, "ultima_carpeta", nueva_ruta)
+            try:
+                with open(ruta_ultima, "w", encoding="utf-8") as fh:
+                    fh.write(nueva_ruta)
+            except OSError:
+                pass
             
             escanear_canciones()
             status_text.value = f"Carpeta: {os.path.basename(ruta_actual)}"
@@ -316,7 +325,51 @@ def main(page: ft.Page):
 
 
 
+    ruta_ultima = os.path.join(raiz_sesion, ".ultima_carpeta.txt")
+
+    def _explorar_carpetas(inicio):
+        dlg = None
+
+        def _cerrar():
+            dlg.open = False
+            page.update()
+
+        def _ir(ruta):
+            try:
+                subs = sorted((x.name for x in os.scandir(ruta) if x.is_dir() and not x.name.startswith(".")), key=str.lower)
+            except OSError:
+                _aviso("No tengo acceso a esa carpeta")
+                return
+            campo.value = ruta
+            lista.controls = [ft.TextButton("⬆ Subir", on_click=lambda e: _ir(os.path.dirname(ruta)))]
+            lista.controls += [ft.TextButton(f"📁 {n}", on_click=lambda e, x=n: _ir(os.path.join(ruta, x))) for n in subs]
+            page.update()
+
+        def _usar(e):
+            ruta = (campo.value or "").strip().strip('"')
+            if not os.path.isdir(ruta):
+                _aviso("Esa carpeta no existe")
+                return
+            _cerrar()
+            establecer_carpeta(ruta)
+
+        campo = ft.TextField(label="Ruta (puedes pegarla y pulsar Enter)", on_submit=lambda e: _ir(campo.value.strip().strip('"')))
+        lista = ft.ListView(height=260, width=320)
+        dlg = ft.AlertDialog(
+            title=ft.Text("Elegir carpeta"),
+            content=ft.Column([campo, lista], tight=True),
+            actions=[ft.TextButton("Usar esta carpeta", on_click=_usar), ft.TextButton("Cancelar", on_click=lambda e: _cerrar())],
+        )
+        page.show_dialog(dlg)
+        _ir(inicio if os.path.isdir(inicio) else os.path.expanduser("~"))
+
     async def abrir_selector_carpeta(e=None):
+        if page.web:
+            if os.environ.get("SPACE_ID"):
+                _aviso("En el servidor público no se pueden explorar carpetas")
+            else:
+                _explorar_carpetas(os.path.expanduser("~"))
+            return
         try:
             await permisos.request(fph.Permission.MANAGE_EXTERNAL_STORAGE)
             await permisos.request(fph.Permission.AUDIO)
@@ -369,6 +422,8 @@ def main(page: ft.Page):
 
     async def on_position_changed(e: fta.AudioPositionChangeEvent):
         nonlocal ultimo_guardado_pos, ignorar_estados_hasta
+        if e.control is not audio_player:
+            return
 
         if lbl_tiempo.value == "EN DIRECTO":
             if panel_lyrics_abierto and lineas_lrc_actuales and inicio_lyrics_radio_ms > 0:
@@ -378,6 +433,7 @@ def main(page: ft.Page):
 
         pos_ms = e.position.in_milliseconds if hasattr(e.position, "in_milliseconds") else int(e.position or 0)
         pos_ms = max(0, pos_ms)
+        _anotar_posicion(pos_ms)
         if not arrastrando_slider and slider_progreso.max > 1000:
             slider_progreso.value = min(pos_ms, slider_progreso.max)
             lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / {formatear_tiempo(slider_progreso.max)}"
@@ -420,7 +476,12 @@ def main(page: ft.Page):
 
     
     async def on_duration_changed(e: fta.AudioDurationChangeEvent):
+        if e.control is not audio_player:
+            return
         dur_ms = e.duration.in_milliseconds if hasattr(e.duration, "in_milliseconds") else int(e.duration or 0)
+        # Los streams por trozos anuncian solo el primer tramo: manda el dato de YouTube
+        if duracion_fijada_ms > 0:
+            return
         if dur_ms > 0:
             slider_progreso.max = dur_ms
             lbl_tiempo.value = f"{formatear_tiempo(slider_progreso.value)} / {formatear_tiempo(dur_ms)}"
@@ -430,9 +491,28 @@ def main(page: ft.Page):
 
     cambiando_pista = False
     ignorar_estados_hasta = 0.0
+    duracion_fijada_ms = 0       # duración real conocida del streaming
+    ganancia_fade = 1.0          # amplitud 0..1 (fundidos y temporizador)
+    cambio_por_fundido = False   # True mientras el fundido cambia de pista
+
+    def _aplicar_ganancia(amp):
+        nonlocal ganancia_fade
+        ganancia_fade = max(0.0, min(1.0, float(amp)))
+        try:
+            if video_player:
+                # El volumen de mpv es cúbico: se compensa con la raíz cúbica
+                video_player.volume = round(100.0 * ganancia_fade ** (1.0 / 3.0), 1)
+                video_player.update()
+            elif audio_player:
+                audio_player.volume = round(ganancia_fade, 3)
+                audio_player.update()
+        except Exception:
+            pass
 
     async def on_state_changed(e: fta.AudioStateChangeEvent):
         nonlocal esta_reproduciendo
+        if e.control is not audio_player:
+            return
         ahora = time.monotonic()
         if e.state == fta.AudioState.COMPLETED:
             if cambiando_pista or ahora < ignorar_estados_hasta:
@@ -503,6 +583,19 @@ def main(page: ft.Page):
         )
         page.services.append(audio_player) if hasattr(page, "services") else page.overlay.append(audio_player)
 
+    audio_reserva = fta.Audio(
+        autoplay=False,
+        release_mode=fta.ReleaseMode.STOP,
+        context=fta.AudioContext(focus=getattr(fta.AudioFocus, "NONE", fta.AudioFocus.GAIN) if es_android else fta.AudioFocus.GAIN, respect_silence=False),
+        on_position_change=on_position_changed if audio_player else None,
+        on_duration_change=on_duration_changed if audio_player else None,
+        on_state_change=on_state_changed if audio_player else None,
+    )
+    page.services.append(audio_reserva) if hasattr(page, "services") else page.overlay.append(audio_reserva)
+    saliente = None          # reproductor de la canción que se está yendo
+    pos_activa_ms = 0        # posición del reproductor activo
+    resueltas_antes = set()
+
 
 
 
@@ -516,6 +609,103 @@ def main(page: ft.Page):
   
 
     modo_aleatorio = False
+    cola_usuario = []        # "Añadir a la cola"
+    historial_pistas = []    # para que "anterior" vuelva a lo escuchado
+    sonadas = set()          # aleatorio sin repeticiones
+    solo_gustan = False
+    orden_biblioteca = "Recientes"
+    ruta_biblioteca = os.path.join(raiz_assets, ".biblioteca.json")
+    try:
+        with open(ruta_biblioteca, encoding="utf-8") as fh:
+            _bib = json.load(fh)
+        gustan, veces = set(_bib["gustan"]), dict(_bib["veces"])
+        listas = dict(_bib.get("listas", {}))
+    except (OSError, ValueError, KeyError, TypeError):
+        gustan, veces, listas = set(), {}, {}
+    lista_activa = None
+
+    def _guardar_biblioteca():
+        try:
+            with open(ruta_biblioteca + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump({"gustan": sorted(gustan), "veces": veces, "listas": listas}, fh)
+            os.replace(ruta_biblioteca + ".tmp", ruta_biblioteca)
+        except OSError:
+            pass
+
+    def _clave(nombre):
+        return os.path.join(ruta_actual, nombre)
+
+    def _indices_activos():
+        todos = range(len(canciones_locales))
+        if lista_activa in listas:
+            en_lista = [i for i in todos if _clave(canciones_locales[i]) in listas[lista_activa]]
+            if en_lista:
+                return en_lista
+        if solo_gustan:
+            marcados = [i for i in todos if _clave(canciones_locales[i]) in gustan]
+            if marcados:
+                return marcados
+        return list(todos)
+
+    def _aviso(texto):
+        try:
+            page.show_dialog(ft.SnackBar(ft.Text(texto)))
+        except Exception:
+            pass
+
+    def alternar_gusta(nombre=None):
+        if nombre is None:
+            if not (0 <= indice_actual < len(canciones_locales)):
+                _aviso("Solo puedes marcar canciones de tu biblioteca")
+                return
+            nombre = canciones_locales[indice_actual]
+        gustan.symmetric_difference_update({_clave(nombre)})
+        _guardar_biblioteca()
+        _pintar_gusta()
+        actualizar_lista_ui()
+
+    def _pintar_gusta():
+        si = 0 <= indice_actual < len(canciones_locales) and _clave(canciones_locales[indice_actual]) in gustan
+        btn_gusta.icon = ft.Icons.FAVORITE_ROUNDED if si else ft.Icons.FAVORITE_BORDER_ROUNDED
+        btn_gusta.icon_color = "#1DB954" if si else ft.Colors.GREY_400
+
+    def encolar(nombre, primero=False):
+        cola_usuario.insert(0 if primero else len(cola_usuario), nombre)
+        _aviso("Sonará a continuación" if primero else "Añadida a la cola")
+
+    lbl_calidad = ft.Text("", size=10, color="#1DB954")
+
+    def _leer_calidad(ruta):
+        ext = os.path.splitext(ruta)[1][1:].upper()
+        try:
+            import mutagen
+            info = mutagen.File(ruta).info
+        except Exception:
+            return ext
+        bits = getattr(info, "bits_per_sample", 0)
+        hz = getattr(info, "sample_rate", 0)
+        if ext in ("FLAC", "WAV") or getattr(info, "codec", "") == "alac":
+            sello = "Hi-Res" if bits > 16 or hz > 48000 else "Lossless"
+            return f"{sello} {bits}/{hz / 1000:g}"
+        kbps = int(getattr(info, "bitrate", 0) / 1000)
+        return f"{ext} {kbps}k" if kbps else ext
+
+    async def _mostrar_calidad(ruta):
+        lbl_calidad.value = await asyncio.to_thread(_leer_calidad, ruta)
+        page.update()
+
+    def toggle_aleatorio(e=None):
+        nonlocal modo_aleatorio
+        modo_aleatorio = not modo_aleatorio
+        sonadas.clear()
+        btn_aleatorio.icon_color = "#1DB954" if modo_aleatorio else ft.Colors.GREY_500
+        page.run_task(prefs.set, "modo_aleatorio", modo_aleatorio)
+        page.update()
+
+    btn_aleatorio = ft.IconButton(icon=ft.Icons.SHUFFLE_ROUNDED, icon_size=22, icon_color=ft.Colors.GREY_500,
+                                  tooltip="Aleatorio", on_click=toggle_aleatorio)
+    btn_gusta = ft.IconButton(icon=ft.Icons.FAVORITE_BORDER_ROUNDED, icon_size=22, tooltip="Me gusta",
+                              on_click=lambda e: alternar_gusta())
     modo_repetir = "all"  # Opciones: "all" (lista), "one" (una), "none" (no repetir)
 
 
@@ -526,11 +716,11 @@ def main(page: ft.Page):
 
         if modo_repetir == "one":
             btn_repetir.icon = ft.Icons.REPEAT_ONE_ROUNDED
-            btn_repetir.icon_color = ft.Colors.AMBER_300
+            btn_repetir.icon_color = "#1DB954"
             btn_repetir.tooltip = "Repetir: Canción actual"
         elif modo_repetir == "all":
             btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
-            btn_repetir.icon_color = ft.Colors.AMBER_300
+            btn_repetir.icon_color = "#1DB954"
             btn_repetir.tooltip = "Repetir: Toda la lista"
         else:
             btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
@@ -541,12 +731,25 @@ def main(page: ft.Page):
         page.update()
 
     
+    def _fijar_duracion(ms):
+        nonlocal duracion_fijada_ms
+        duracion_fijada_ms = ms
+
     async def cortar_todo_audio(detener_radio=True):
         """Detiene al instante cualquier motor activo (local, stream, transición o radio)."""
-        nonlocal esta_reproduciendo, transicion_programada, en_transicion_global, ignorar_estados_hasta
+        nonlocal esta_reproduciendo, transicion_programada, en_transicion_global, ignorar_estados_hasta, duracion_fijada_ms
         ignorar_estados_hasta = time.monotonic() + 3.0
-        transicion_programada = False
-        en_transicion_global = False
+        duracion_fijada_ms = 0
+        # Un cambio manual anula el fundido; el automático conserva el volumen bajo
+        if not cambio_por_fundido:
+            transicion_programada = False
+            en_transicion_global = False
+            _aplicar_ganancia(1.0)
+            if saliente:
+                try:
+                    await saliente.pause()
+                except Exception:
+                    pass
         esta_reproduciendo = False
 
         if detener_radio:
@@ -554,21 +757,27 @@ def main(page: ft.Page):
 
         try:
             if video_player:
-                video_player.volume = 100.0
                 await video_player.pause()
             if audio_player:
-                audio_player.volume = 1.0
                 await audio_player.pause()
         except Exception:
             pass
 
 
-    async def reproducir_indice(indice):
+    async def reproducir_indice(indice, volviendo=False):
         nonlocal indice_actual, esta_reproduciendo, pausado_por_usuario, cambiando_pista, ignorar_estados_hasta, token_reproduccion, titulo_stream_actual, url_stream_actual, modo_video_yt, transicion_programada, playlist_local_cargada, playlist_stream_cargada, token_cola_stream
         if not canciones_locales or indice < 0 or indice >= len(canciones_locales):
             return
 
+        if not volviendo and 0 <= indice_actual < len(canciones_locales) and indice_actual != indice:
+            historial_pistas.append(canciones_locales[indice_actual])
+            del historial_pistas[:-100]
         indice_actual = indice
+        sonadas.add(canciones_locales[indice])
+        veces[_clave(canciones_locales[indice])] = veces.get(_clave(canciones_locales[indice]), 0) + 1
+        _guardar_biblioteca()
+        _pintar_gusta()
+        page.run_task(_mostrar_calidad, _clave(canciones_locales[indice]))
         token_reproduccion += 1
         token_cola_stream += 1
         mi_token = token_reproduccion
@@ -614,6 +823,8 @@ def main(page: ft.Page):
             cambiando_pista = True
             ignorar_estados_hasta = time.monotonic() + 1.2
             ruta_completa = _ruta_media(nombre)
+            if page.web and not os.environ.get("SPACE_ID"):
+                ruta_completa = _url_archivo(os.path.join(ruta_actual, nombre))
 
             try:
                 if video_player:
@@ -691,7 +902,7 @@ def main(page: ft.Page):
     btn_repetir = ft.IconButton(
         icon=ft.Icons.REPEAT_ROUNDED,
         icon_size=22,
-        icon_color=ft.Colors.AMBER_300,
+        icon_color="#1DB954",
         tooltip="Repetir: Toda la lista",
         on_click=toggle_repetir,
     )
@@ -727,18 +938,36 @@ def main(page: ft.Page):
                 await reproducir_indice(base)
                 return
 
-            if modo_aleatorio and total > 1:
-                candidatos = [i for i in range(total) if i != base]
-                await reproducir_indice(random.choice(candidatos))
+            while cola_usuario:
+                nom = cola_usuario.pop(0)
+                if nom in canciones_locales:
+                    await reproducir_indice(canciones_locales.index(nom))
+                    return
+
+            activos = _indices_activos()
+            if modo_aleatorio and len(activos) > 1:
+                libres = [i for i in activos if i != base and canciones_locales[i] not in sonadas]
+                if not libres:
+                    if auto and modo_repetir == "none":
+                        return
+                    sonadas.clear()
+                    libres = [i for i in activos if i != base]
+                await reproducir_indice(random.choice(libres))
                 return
 
-            if auto and modo_repetir == "none" and (base + 1) >= total:
+            despues = [i for i in activos if i > base]
+            if not despues and auto and modo_repetir == "none":
                 return
-
-            await reproducir_indice((base + 1) % total)
+            await reproducir_indice(despues[0] if despues else activos[0])
 
     async def anterior_cancion(e):
         nonlocal indice_video_yt
+        # Como en los reproductores comerciales: tras 3 s, "anterior" reinicia la canción
+        if not radio_actual_url and slider_progreso.max > 1000 and slider_progreso.value > 3000:
+            slider_progreso.value = 0
+            motor = video_player or audio_player
+            await motor.seek(ft.Duration(milliseconds=0))
+            return
         if radio_actual_url:
             favs = list(radios_favoritas.values())
             if favs:
@@ -757,15 +986,20 @@ def main(page: ft.Page):
         if canciones_locales:
             total = len(canciones_locales)
             base = indice_actual if 0 <= indice_actual < total else 0
-            if modo_aleatorio and total > 1:
-                candidatos = [i for i in range(total) if i != base]
-                await reproducir_indice(random.choice(candidatos))
-            else:
-                await reproducir_indice((base - 1) % total)
+            while historial_pistas:
+                nom = historial_pistas.pop()
+                if nom in canciones_locales:
+                    await reproducir_indice(canciones_locales.index(nom), volviendo=True)
+                    return
+            await reproducir_indice((base - 1) % total)
 
 
 
 
+
+    async def _saltar_a(ms):
+        motor = video_player or audio_player
+        await motor.seek(ft.Duration(milliseconds=int(ms)))
 
     def on_slider_start(e):
         nonlocal arrastrando_slider
@@ -972,6 +1206,137 @@ def main(page: ft.Page):
         on_change=filtrar_biblioteca_local,
     )
 
+    def cambiar_orden(e=None):
+        nonlocal orden_biblioteca
+        ops = ["Recientes", "A-Z", "Más escuchadas"]
+        orden_biblioteca = ops[(ops.index(orden_biblioteca) + 1) % len(ops)]
+        txt_orden.value = f"Orden: {orden_biblioteca}"
+        actualizar_lista_ui()
+
+    def cambiar_solo_gustan(e=None):
+        nonlocal solo_gustan
+        solo_gustan = not solo_gustan
+        txt_gustan.value = "♥ Tus me gusta ✓" if solo_gustan else "♡ Tus me gusta"
+        actualizar_lista_ui()
+
+    def abrir_listas(cancion=None):
+        dlg = None
+
+        def _cerrar():
+            dlg.open = False
+            page.update()
+
+        def _elegir(nombre):
+            nonlocal lista_activa
+            if cancion is None:
+                lista_activa = nombre
+                txt_listas.value = f"Lista: {nombre}" if nombre else "Listas"
+            else:
+                pistas = listas[nombre]
+                ruta = _clave(cancion)
+                if ruta in pistas:
+                    pistas.remove(ruta)
+                    _aviso(f"Quitada de {nombre}")
+                else:
+                    pistas.append(ruta)
+                    _aviso(f"Añadida a {nombre}")
+                _guardar_biblioteca()
+            _cerrar()
+            actualizar_lista_ui()
+
+        def _borrar(nombre):
+            nonlocal lista_activa
+            listas.pop(nombre, None)
+            if lista_activa == nombre:
+                lista_activa = None
+                txt_listas.value = "Listas"
+            _guardar_biblioteca()
+            _cerrar()
+            actualizar_lista_ui()
+
+        def _crear(e):
+            nombre = (campo.value or "").strip()
+            if not nombre:
+                return
+            listas.setdefault(nombre, [])
+            if cancion is not None and _clave(cancion) in listas[nombre]:
+                _cerrar()
+                return
+            _guardar_biblioteca()
+            _elegir(nombre)
+
+        campo = ft.TextField(label="Nueva lista", on_submit=_crear)
+        filas = [ft.TextButton("Toda la biblioteca", on_click=lambda e: _elegir(None))] if cancion is None else []
+        for n, pistas in listas.items():
+            marca = "✓ " if cancion is not None and _clave(cancion) in pistas else ""
+            filas.append(ft.Row([
+                ft.TextButton(f"{marca}{n} ({len(pistas)})", expand=True, on_click=lambda e, x=n: _elegir(x)),
+                ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, tooltip="Borrar lista", on_click=lambda e, x=n: _borrar(x)),
+            ]))
+        dlg = ft.AlertDialog(
+            title=ft.Text("Tus listas"),
+            content=ft.Column(filas + [campo], tight=True, scroll=ft.ScrollMode.AUTO),
+            actions=[ft.TextButton("Crear", on_click=_crear), ft.TextButton("Cerrar", on_click=lambda e: _cerrar())],
+        )
+        page.show_dialog(dlg)
+
+    async def iniciar_flow(e=None):
+        nonlocal modo_aleatorio
+        indices = _indices_activos()
+        if not indices:
+            return
+        # Sorteo ponderado: pesan más tus me gusta y lo que más escuchas
+        def _peso(i):
+            k = _clave(canciones_locales[i])
+            return 1 + min(veces.get(k, 0), 10) + (6 if k in gustan else 0)
+        mezcla = sorted(indices, key=lambda i: random.random() ** (1.0 / _peso(i)), reverse=True)
+        cola_usuario[:] = [canciones_locales[i] for i in mezcla[1:50]]
+        if not modo_aleatorio:
+            toggle_aleatorio()
+        await reproducir_indice(mezcla[0])
+
+    minutos_apagado = 0
+    tarea_apagado = None
+
+    async def _apagar_tras(minutos):
+        nonlocal minutos_apagado
+        await asyncio.sleep(minutos * 60 - 30)
+        try:
+            for paso in range(120, -1, -1):
+                _aplicar_ganancia((paso / 120.0) ** 2)
+                await asyncio.sleep(0.25)
+            if esta_reproduciendo:
+                await toggle_play_pause(None)
+        finally:
+            _aplicar_ganancia(1.0)
+        minutos_apagado = 0
+        txt_apagado.value = "⏱ Apagado"
+        page.update()
+
+    def cambiar_apagado(e=None):
+        nonlocal minutos_apagado, tarea_apagado
+        ops = [0, 15, 30, 60]
+        minutos_apagado = ops[(ops.index(minutos_apagado) + 1) % len(ops)]
+        if tarea_apagado:
+            tarea_apagado.cancel()
+            tarea_apagado = None
+        if minutos_apagado:
+            tarea_apagado = page.run_task(_apagar_tras, minutos_apagado)
+        txt_apagado.value = f"⏱ {minutos_apagado} min" if minutos_apagado else "⏱ Apagado"
+        page.update()
+
+    txt_listas = ft.Text("Listas", size=12)
+    txt_apagado = ft.Text("⏱ Apagado", size=12)
+    txt_orden = ft.Text("Orden: Recientes", size=12)
+    txt_gustan = ft.Text("♡ Tus me gusta", size=12)
+    fila_filtros = ft.Row([
+        ft.OutlinedButton(content=txt_gustan, on_click=cambiar_solo_gustan),
+        ft.OutlinedButton(content=txt_orden, on_click=cambiar_orden),
+        ft.OutlinedButton(content=txt_listas, on_click=lambda e: abrir_listas()),
+        ft.OutlinedButton("Mi Flow", icon=ft.Icons.AUTO_AWESOME, on_click=iniciar_flow),
+        ft.OutlinedButton(content=txt_apagado, on_click=cambiar_apagado),
+    ], spacing=8, wrap=True)
+
     def escanear_canciones(e=None):
         nonlocal canciones_locales, indice_actual, playlist_local_cargada
         exts = (".m4a", ".mp3", ".webm", ".opus", ".ogg", ".wav", ".flac", ".aac")
@@ -1002,7 +1367,7 @@ def main(page: ft.Page):
                 ruta_sub = os.path.join(ruta_actual, sub)
                 chips_carpetas.append(
                     ft.Chip(
-                        leading=ft.Icon(ft.Icons.FOLDER, size=14, color=ft.Colors.AMBER_300),
+                        leading=ft.Icon(ft.Icons.FOLDER, size=14, color="#1DB954"),
                         label=ft.Text(sub, size=11),
                         on_click=lambda _, r=ruta_sub: establecer_carpeta(r),
                     )
@@ -1021,7 +1386,7 @@ def main(page: ft.Page):
                             ft.Text(
                                 f"No se ven canciones en '{os.path.basename(ruta_actual)}'. "
                                 "En Android 14/15 debes conceder acceso o elegir tu carpeta de música:",
-                                color=ft.Colors.AMBER_300,
+                                color="#1DB954",
                                 size=12,
                             ),
                             ft.Button(
@@ -1110,6 +1475,7 @@ def main(page: ft.Page):
             pass
 
     def log(mensaje):
+        mensaje = re.sub(r"\x1b?\[[0-9;]*m", "", str(mensaje))  # quita códigos de color
         def _agregar():
             log_column.controls.append(ft.Text(mensaje, size=12, selectable=True))
             if len(log_column.controls) > 150:
@@ -1455,7 +1821,7 @@ def main(page: ft.Page):
                     with ui_lock:
                         fallidas += 1
                     msg_error = str(ultimo_err).replace("ERROR: ", "").strip() or "Error desconocido"
-                    log(f"✖ Falló ({titulo_previo}): {msg_error[:75]}")
+                    log(f"✖ Falló ({titulo_previo}): {msg_error[:300]}")
 
                 with ui_lock:
                     completadas += 1
@@ -1517,6 +1883,7 @@ def main(page: ft.Page):
             ft.Row([ft.Icon(ft.Icons.FOLDER, size=14, color=ft.Colors.GREY_400), lbl_ruta_actual]),
             fila_subcarpetas_ui,
             txt_filtro_musica,
+            fila_filtros,
             ft.Divider(height=1),
             lista_canciones_ui
         ], expand=True, spacing=8)
@@ -1588,69 +1955,109 @@ def main(page: ft.Page):
             return
 
         duracion = max(2, min(20, int(segundos_transicion)))
-        restante_s = max(0.0, (slider_progreso.max - pos_ms) / 1000.0)
+        restante_s = max(0.0, (slider_progreso.max - pos_ms) / 1000.0) / (1.0 + pitch_porcentaje / 100.0)
+
+        # Buscar con antelación el enlace de la siguiente en streaming
+        if modo_video_yt and videos_yt_actuales and not modo_aleatorio and restante_s <= duracion + 20:
+            sig = videos_yt_actuales[(indice_video_yt + 1) % len(videos_yt_actuales)][0]
+            if sig not in resueltas_antes:
+                resueltas_antes.add(sig)
+                page.run_thread(_resolver_directo, sig)
 
         # No iniciar transición en pistas más cortas que la propia transición + 3s
         if slider_progreso.max <= (duracion * 1000 + 3000):
             return
 
-        # Iniciar el fundido exactamente cuando faltan 'duracion' segundos
-        if 1.0 < restante_s <= float(duracion):
+        # Sin siguiente canción no hay nada que fundir
+        if (modo_repetir == "none" and not modo_video_yt and not modo_aleatorio
+                and indice_actual + 1 >= len(canciones_locales)):
+            return
+
+        # La bajada dura la mitad de la transición: empezar ahí para no recortar el final
+        if 1.0 < restante_s <= duracion + 0.5:
             transicion_programada = True
             page.run_task(_ejecutar_transicion_global_pista)
 
+    def _anotar_posicion(ms):
+        nonlocal pos_activa_ms
+        pos_activa_ms = ms
+
     async def _ejecutar_transicion_global_pista():
-        nonlocal en_transicion_global, transicion_programada, ignorar_estados_hasta
+        nonlocal en_transicion_global, transicion_programada, ignorar_estados_hasta, cambio_por_fundido
+        nonlocal audio_player, audio_reserva, saliente, pos_activa_ms
 
         if en_transicion_global or not transicion_activa or not esta_reproduciendo:
             transicion_programada = False
             return
 
         en_transicion_global = True
-        # Bloquear cualquier evento on_video_complete durante toda la transición
-        ignorar_estados_hasta = time.monotonic() + float(segundos_transicion) + 3.0
-
-        def _poner_volumen(valor_0_a_1):
-            v = max(0.0, min(1.0, float(valor_0_a_1)))
-            try:
-                if video_player:
-                    video_player.volume = round(v * 100.0, 1)
-                    video_player.update()
-                else:
-                    audio_player.volume = round(v, 3)
-                    audio_player.update()
-            except Exception:
-                pass
-
+        ignorar_estados_hasta = time.monotonic() + float(segundos_transicion) + 8.0
+        duracion = max(2.0, min(20.0, float(segundos_transicion)))
+        factor = 1.0 + pitch_porcentaje / 100.0
+        cola = None
         try:
-            dur_fade = max(2.0, min(20.0, float(segundos_transicion)))
-            mitad_fade = dur_fade * 0.5
-            pasos = max(10, int(mitad_fade * 5))
-            espera = mitad_fade / pasos
+            if video_player:
+                # Android: la canción que se va continúa en el reproductor de apoyo
+                origen = None
+                if modo_video_yt:
+                    if url_stream_actual in cache_streams_yt:
+                        origen = cache_streams_yt[url_stream_actual][0]
+                    elif url_stream_actual in urls_directas:
+                        origen = _url_local(url_stream_actual)
+                elif 0 <= indice_actual < len(canciones_locales):
+                    origen = os.path.join(ruta_actual, canciones_locales[indice_actual])
+                if origen:
+                    try:
+                        audio_reserva.src = origen
+                        audio_reserva.volume = 1.0
+                        audio_reserva.playback_rate = factor
+                        audio_reserva.update()
+                        await audio_reserva.play()
+                        await audio_reserva.seek(ft.Duration(milliseconds=int(slider_progreso.value)))
+                        cola = audio_reserva
+                    except Exception:
+                        cola = None
+            else:
+                # Web/PC: el actual sigue sonando y la siguiente entra en el otro
+                cola = audio_player
+                audio_player, audio_reserva = audio_reserva, audio_player
 
-            # 1. Bajada progresiva de volumen (Fade-Out)
-            for i in range(pasos, -1, -1):
-                if not transicion_activa or not esta_reproduciendo:
-                    return
-                _poner_volumen(i / pasos)
-                await asyncio.sleep(espera)
+            saliente = cola
+            pos_activa_ms = 0
+            _aplicar_ganancia(0.0)
+            cambio_por_fundido = True
+            try:
+                await siguiente_cancion(None, auto=True)
+            finally:
+                cambio_por_fundido = False
+            mi_token = token_reproduccion
 
-            if not transicion_activa or not esta_reproduciendo:
-                return
+            # No empezar a cruzar hasta que la nueva suene de verdad
+            limite = time.monotonic() + 6.0
+            while not video_player and pos_activa_ms <= 0 and time.monotonic() < limite:
+                await asyncio.sleep(0.05)
 
-            # 2. Cambiar de canción con volumen a 0 y bloquear doble salto
-            ignorar_estados_hasta = time.monotonic() + 2.5
-            await siguiente_cancion(None, auto=True)
-            await asyncio.sleep(0.25)
-
-            # 3. Subida progresiva de volumen (Fade-In)
-            for i in range(1, pasos + 1):
-                if not transicion_activa or not esta_reproduciendo:
+            inicio = time.monotonic()
+            while transicion_activa and esta_reproduciendo and mi_token == token_reproduccion:
+                x = min(1.0, (time.monotonic() - inicio) / duracion)
+                # Potencia constante: el volumen conjunto se percibe estable
+                _aplicar_ganancia(math.sin(x * math.pi / 2))
+                if cola:
+                    cola.volume = round(math.cos(x * math.pi / 2), 3)
+                    cola.update()
+                if x >= 1.0:
                     break
-                _poner_volumen(i / pasos)
-                await asyncio.sleep(espera)
+                await asyncio.sleep(0.08)
         finally:
-            _poner_volumen(1.0)
+            if cola:
+                try:
+                    await cola.pause()
+                    cola.volume = 1.0
+                    cola.update()
+                except Exception:
+                    pass
+            saliente = None
+            _aplicar_ganancia(1.0)
             ignorar_estados_hasta = time.monotonic() + 1.0
             en_transicion_global = False
             transicion_programada = False
@@ -1677,6 +2084,12 @@ def main(page: ft.Page):
             and slider_progreso.value > (slider_progreso.max - 3000)
             and pos_ms < 1500
         ):
+
+            if modo_aleatorio or modo_repetir == "one" or cola_usuario or solo_gustan or lista_activa:
+                # La lista nativa avanza en orden: imponer aleatorio / repetir una
+                ignorar_estados_hasta = time.monotonic() + 3.0
+                page.run_task(siguiente_cancion, None, True)
+                return
 
             if modo_video_yt and videos_yt_actuales and (indice_video_yt + 1) < len(videos_yt_actuales):
                 indice_video_yt += 1
@@ -1777,7 +2190,33 @@ def main(page: ft.Page):
 
 
 
+    MODOS_SONIDO = {
+        "original": ("Original", {}),
+        "nivelado": ("Volumen nivelado", {"af": "lavfi=[dynaudnorm=f=250:g=15:p=0.95]"}),
+        "graves": ("Más graves", {"af": "lavfi=[bass=g=6:f=100,alimiter=limit=0.95]"}),
+        "voz": ("Voz clara", {"af": "lavfi=[equalizer=f=3000:t=q:w=1:g=4,alimiter=limit=0.95]"}),
+        "vinilo": ("Vinilo DJ", {"audio-pitch-correction": False}),
+    }
+    ruta_modo_sonido = os.path.join(raiz_assets, ".modo_sonido.txt")
+    try:
+        with open(ruta_modo_sonido, encoding="utf-8") as fh:
+            modo_sonido = fh.read().strip()
+    except OSError:
+        modo_sonido = "original"
+    if modo_sonido not in MODOS_SONIDO:
+        modo_sonido = "original"
+
+    extra_video = {}
+    if ftv:
+        try:
+            props = {"gapless-audio": True, "replaygain": "track"}
+            props.update(MODOS_SONIDO[modo_sonido][1])
+            extra_video["configuration"] = ftv.VideoConfiguration(mpv_properties=props)
+        except (TypeError, AttributeError):
+            pass  # versión de flet-video sin mpv_properties
+
     video_player = ftv.Video(
+        **extra_video,
         playlist=[],
         playlist_mode=ftv.PlaylistMode.NONE,
         aspect_ratio=16 / 9,
@@ -2415,6 +2854,136 @@ def main(page: ft.Page):
         finally:
             descargas_en_curso_yt.pop(url_objetivo, None)
 
+    # ---- Reproducción inmediata: enlace directo + descarga en segundo plano ----
+    urls_directas = {}     # url pedida -> (enlace, cabeceras, título, ms, caduca)
+    proxy_directo = None
+    tareas_cache = set()
+
+    def _resolver_directo(url):
+        dato = urls_directas.get(url)
+        if dato and time.monotonic() < dato[4]:
+            return dato
+        consulta = url
+        if url.startswith("ytsearch"):
+            consulta = "ytsearch1:" + url.split(":", 1)[1] + " audio"
+        opciones = {
+            "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]",
+            "quiet": True, "no_warnings": True, "noplaylist": True,
+            "socket_timeout": 10, "logger": _LoggerSilencioso(),
+        }
+        try:
+            with yt_dlp.YoutubeDL(opciones) as ydl:
+                info = ydl.extract_info(consulta, download=False)
+            if "entries" in info:
+                info = next(x for x in info["entries"] if x)
+            dato = (info["url"], dict(info.get("http_headers") or {}), info.get("title", ""),
+                    int((info.get("duration") or 0) * 1000), time.monotonic() + 3600)
+        except Exception:
+            return None
+        urls_directas[url] = dato
+        return dato
+
+    archivos_web = {}   # clave aleatoria -> ruta del archivo
+
+    def _url_archivo(ruta):
+        clave = secrets.token_urlsafe(12)
+        archivos_web[clave] = ruta
+        return f"http://127.0.0.1:{_puerto_puente()}/f/{clave}"
+
+    def _url_local(url):
+        return f"http://127.0.0.1:{_puerto_puente()}/s/{urllib.parse.quote(url, safe='')}"
+
+    def _puerto_puente():
+        nonlocal proxy_directo
+        if proxy_directo is None:
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+            class _Puente(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def _enviar_archivo(self, ruta):
+                    try:
+                        total = os.path.getsize(ruta)
+                        ini, fin = 0, total - 1
+                        rango = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+                        if rango:
+                            ini = int(rango[1])
+                            fin = min(int(rango[2] or fin), fin)
+                        self.send_response(206 if rango else 200)
+                        ext = os.path.splitext(ruta)[1].lower()
+                        tipos = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".flac": "audio/flac", ".wav": "audio/wav"}
+                        self.send_header("Content-Type", tipos.get(ext, "audio/ogg" if ext in (".ogg", ".opus") else "audio/webm"))
+                        self.send_header("Content-Length", str(fin - ini + 1))
+                        self.send_header("Accept-Ranges", "bytes")
+                        if rango:
+                            self.send_header("Content-Range", f"bytes {ini}-{fin}/{total}")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.end_headers()
+                        with open(ruta, "rb") as fh:
+                            fh.seek(ini)
+                            quedan = fin - ini + 1
+                            while quedan > 0:
+                                trozo = fh.read(min(65536, quedan))
+                                if not trozo:
+                                    break
+                                self.wfile.write(trozo)
+                                quedan -= len(trozo)
+                    except OSError:
+                        pass
+
+                def do_GET(self):
+                    if self.path.startswith("/f/"):
+                        ruta = archivos_web.get(self.path[3:])
+                        if ruta:
+                            self._enviar_archivo(ruta)
+                        else:
+                            self.send_error(404)
+                        return
+                    dato = urls_directas.get(urllib.parse.unquote(self.path[3:]))
+                    if not dato:
+                        self.send_error(404)
+                        return
+                    cab = dict(dato[1])
+                    if self.headers.get("Range"):
+                        cab["Range"] = self.headers["Range"]
+                    try:
+                        with urllib.request.urlopen(urllib.request.Request(dato[0], headers=cab), timeout=20) as r:
+                            self.send_response(r.status)
+                            for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                                if r.headers.get(h):
+                                    self.send_header(h, r.headers[h])
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.end_headers()
+                            while True:
+                                trozo = r.read(32768)
+                                if not trozo:
+                                    break
+                                self.wfile.write(trozo)
+                    except Exception:
+                        pass  # el reproductor cerró la conexión o caducó el enlace
+
+            proxy_directo = ThreadingHTTPServer(("127.0.0.1", 0), _Puente)
+            proxy_directo.daemon_threads = True
+            threading.Thread(target=proxy_directo.serve_forever, daemon=True).start()
+        return proxy_directo.server_port
+
+    async def obtener_para_reproducir(url):
+        if url in cache_streams_yt:
+            return await obtener_archivo_cache_yt(url)
+        dato = await asyncio.to_thread(_resolver_directo, url)
+        if not dato:
+            return await obtener_archivo_cache_yt(url)
+
+        async def _guardar_en_cache():
+            await asyncio.sleep(3)  # primero que arranque el sonido
+            await obtener_archivo_cache_yt(url)
+
+        tarea = asyncio.create_task(_guardar_en_cache())
+        tareas_cache.add(tarea)
+        tarea.add_done_callback(tareas_cache.discard)
+        return _url_local(url), dato[2], dato[3]
+
     semaforo_precarga = asyncio.Semaphore(2)
 
     playlist_stream_cargada = False
@@ -2524,6 +3093,7 @@ def main(page: ft.Page):
 
 
     async def reproducir_video_youtube(video_url, titulo, idx_lista=None, _intentos_fallidos=0):
+        lbl_calidad.value = ""
         nonlocal indice_actual, esta_reproduciendo, indice_video_yt, url_stream_actual, token_reproduccion
         nonlocal modo_video_yt, playlist_local_cargada, playlist_stream_cargada, base_idx_stream_nativa, pistas_en_playlist_nativa, cambiando_pista, ignorar_estados_hasta, token_cola_stream
 
@@ -2597,7 +3167,7 @@ def main(page: ft.Page):
                 page.update()
 
         try:
-            stream_url, titulo_real, dur_yt_ms = await obtener_archivo_cache_yt(video_url)
+            stream_url, titulo_real, dur_yt_ms = await obtener_para_reproducir(video_url)
 
             # Si el usuario cambió de lista mientras descargaba, abortar esta pista
             if mi_token_rep != token_reproduccion:
@@ -2612,6 +3182,7 @@ def main(page: ft.Page):
             lbl_cancion_actual.value = titulo_final
             lbl_video_mini.value = titulo_final
             modo_video_yt = True
+            _fijar_duracion(dur_yt_ms if dur_yt_ms > 1000 else 0)
             if dur_yt_ms > 1000:
                 slider_progreso.max = dur_yt_ms
                 slider_progreso.value = 0
@@ -2853,7 +3424,7 @@ def main(page: ft.Page):
                             content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
                             leading=portada,
                             title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                            subtitle=ft.Text(subtitulo, size=11, color=ft.Colors.AMBER_200),
+                            subtitle=ft.Text(subtitulo, size=11, color="#1DB954"),
                             on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, limitar_hilos_descarga()),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
@@ -3460,8 +4031,14 @@ def main(page: ft.Page):
 
             async def _esperar_y_apagar():
                 try:
-                    await asyncio.sleep(minutos * 60)
-                    await detener_radio_activa()
+                    await asyncio.sleep(minutos * 60 - 30)
+                    try:
+                        for paso in range(120, -1, -1):
+                            _aplicar_ganancia((paso / 120.0) ** 2)
+                            await asyncio.sleep(0.25)
+                        await detener_radio_activa()
+                    finally:
+                        _aplicar_ganancia(1.0)
                     btn_sleep_radio.icon_color = ft.Colors.GREY_300
                     lbl_estado_radio.value = f"💤 Radio apagada tras {minutos} min."
                     page.update()
@@ -3469,7 +4046,7 @@ def main(page: ft.Page):
                     pass
 
             radio_sleep_tarea = page.run_task(_esperar_y_apagar)
-            btn_sleep_radio.icon_color = ft.Colors.AMBER_300
+            btn_sleep_radio.icon_color = "#1DB954"
             lbl_estado_radio.value = f"⏱ Apagado automático en {minutos} min"
             _cerrar()
 
@@ -3512,9 +4089,9 @@ def main(page: ft.Page):
             es_fav = (tarjeta.data in radios_favoritas)
             tarjeta.border = ft.Border.all(
                 2 if es_activa else 1,
-                ft.Colors.AMBER_300 if es_activa else ft.Colors.GREY_800,
+                "#1DB954" if es_activa else ft.Colors.GREY_800,
             )
-            tarjeta.bgcolor = ft.Colors.AMBER_900 if es_activa else ft.Colors.GREY_900
+            tarjeta.bgcolor = "#1DB954" if es_activa else ft.Colors.GREY_900
             col = tarjeta.content
             if isinstance(col, ft.Column) and col.controls:
                 stack_logo = col.controls[0].content
@@ -3524,7 +4101,7 @@ def main(page: ft.Page):
                     if len(stack_logo.controls) > 2:
                         btn_fav = stack_logo.controls[2]
                         btn_fav.icon = ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED
-                        btn_fav.icon_color = ft.Colors.AMBER_300 if es_fav else ft.Colors.GREY_400
+                        btn_fav.icon_color = "#1DB954" if es_fav else ft.Colors.GREY_400
                         
                         
     def _resolver_url_stream_directa(url_raw, ctx):
@@ -3789,6 +4366,7 @@ def main(page: ft.Page):
         mi_token_rep_radio = token_reproduccion
 
         await cortar_todo_audio(detener_radio=False)
+        lbl_calidad.value = ""
 
 
         if radio_grabando:
@@ -3946,7 +4524,7 @@ def main(page: ft.Page):
             ft.Container(
                 padding=20,
                 alignment=ft.Alignment.CENTER,
-                content=ft.ProgressRing(color=ft.Colors.AMBER_300),
+                content=ft.ProgressRing(color="#1DB954"),
             )
         ]
         page.update()
@@ -4022,14 +4600,14 @@ def main(page: ft.Page):
                     width=20,
                     height=20,
                     border_radius=10,
-                    bgcolor=ft.Colors.AMBER_300,
+                    bgcolor="#1DB954",
                     alignment=ft.Alignment.CENTER,
                     content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=13, color=ft.Colors.BLACK),
                 )
                 btn_estrella = ft.IconButton(
                     icon=ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED,
                     icon_size=18,
-                    icon_color=ft.Colors.AMBER_300 if es_fav else ft.Colors.GREY_400,
+                    icon_color="#1DB954" if es_fav else ft.Colors.GREY_400,
                     tooltip="Añadir o quitar de favoritas",
                     padding=0,
                     width=24,
@@ -4041,10 +4619,10 @@ def main(page: ft.Page):
                 items.append(
                     ft.Container(
                         data=stream,
-                        bgcolor=ft.Colors.AMBER_900 if es_activa else ft.Colors.GREY_900,
+                        bgcolor="#1DB954" if es_activa else ft.Colors.GREY_900,
                         border=ft.Border.all(
                             2 if es_activa else 1,
-                            ft.Colors.AMBER_300 if es_activa else ft.Colors.GREY_800,
+                            "#1DB954" if es_activa else ft.Colors.GREY_800,
                         ),
                         border_radius=12,
                         padding=8,
@@ -4229,7 +4807,7 @@ def main(page: ft.Page):
                 panel_lyrics_abierto = True
                 panel_lyrics.visible = True
                 btn_ver_lyrics.icon = ft.Icons.LYRICS
-                btn_ver_lyrics.icon_color = ft.Colors.AMBER_300
+                btn_ver_lyrics.icon_color = "#1DB954"
                 cargar_lyrics_cancion_actual(titulo_custom=q)
 
 
@@ -4293,7 +4871,7 @@ def main(page: ft.Page):
                                 txt_buscar_radio,
                                 ft.IconButton(
                                     icon=ft.Icons.SEARCH,
-                                    bgcolor=ft.Colors.AMBER_300,
+                                    bgcolor="#1DB954",
                                     icon_color=ft.Colors.BLACK,
                                     tooltip="Buscar emisora",
                                     on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
@@ -5248,7 +5826,7 @@ def main(page: ft.Page):
             fecha = item.get("fecha", "")
 
             if tipo == "local":
-                icono = ft.Icon(ft.Icons.MUSIC_NOTE, color=ft.Colors.AMBER_300)
+                icono = ft.Icon(ft.Icons.MUSIC_NOTE, color="#1DB954")
                 sub = f"Local • {fecha}"
             elif tipo == "radio":
                 icono = ft.Icon(ft.Icons.RADIO, color=ft.Colors.RED_400)
@@ -6083,7 +6661,7 @@ def main(page: ft.Page):
         chips_famosos = [
             ft.Chip(
                 label=ft.Text(nom, size=12),
-                leading=ft.Icon(ft.Icons.STAR_ROUNDED, size=15, color=ft.Colors.AMBER_300),
+                leading=ft.Icon(ft.Icons.STAR_ROUNDED, size=15, color="#1DB954"),
                 on_click=lambda _, a=nom: _lanzar(a),
             )
             for nom in famosos_ejemplo
@@ -6524,7 +7102,7 @@ def main(page: ft.Page):
         tarjetas_mixes = []
         paleta_spotify = [
             ft.Colors.CYAN_400,
-            ft.Colors.AMBER_400,
+            "#1DB954",
             ft.Colors.PINK_400,
             ft.Colors.GREEN_400,
             ft.Colors.DEEP_ORANGE_400,
@@ -6583,7 +7161,7 @@ def main(page: ft.Page):
             mood_titulo = "Energía de mañana"
             mood_sub = "Ritmos activos para arrancar el día"
             mood_artistas = ["Fred again..", "Kaytranada", "Disclosure", "Calvin Harris"]
-            mood_color = ft.Colors.AMBER_600
+            mood_color = "#1DB954"
         elif 14 <= hora_actual < 21:
             mood_titulo = "Tarde Chill & Groove"
             mood_sub = "Melodic, Afro House y ambiente relajado"
@@ -6596,7 +7174,7 @@ def main(page: ft.Page):
             mood_color = ft.Colors.DEEP_PURPLE_500
             
         generos_electronicos = [
-            ("Afro House", "Keinemusik, Black Coffee, Hugel, Moojo", ft.Colors.AMBER_400, ["#D97706", "#78350F", "#090D16"], ft.Icons.WB_TWILIGHT_ROUNDED, ["Keinemusik", "Black Coffee", "Hugel", "Francis Mercier"]),
+            ("Afro House", "Keinemusik, Black Coffee, Hugel, Moojo", "#1DB954", ["#D97706", "#78350F", "#090D16"], ft.Icons.WB_TWILIGHT_ROUNDED, ["Keinemusik", "Black Coffee", "Hugel", "Francis Mercier"]),
             ("Melodic Techno", "Anyma, Tale Of Us, ARTBAT, Massano", ft.Colors.CYAN_400, ["#0891B2", "#1E1B4B", "#090D16"], ft.Icons.AUTO_AWESOME_ROUNDED, ["Anyma", "ARTBAT", "Massano", "Stephan Bodzin"]),
             ("Deep House", "Ben Böhmer, Nora En Pure, Lane 8, Tinlicker", ft.Colors.TEAL_400, ["#0D9488", "#134E4A", "#090D16"], ft.Icons.WATER_ROUNDED, ["Ben Böhmer", "Nora En Pure", "Lane 8", "Tinlicker"]),
             ("Organic House", "Sébastien Léger, Tim Green, Bedouin, Roy Rosenfeld", ft.Colors.LIGHT_GREEN_400, ["#65A30D", "#365314", "#090D16"], ft.Icons.SPA_ROUNDED, ["Sébastien Léger", "Tim Green", "Bedouin", "Roy Rosenfeld"]),
@@ -6704,7 +7282,7 @@ def main(page: ft.Page):
                 _crear_tarjeta_cuadrada_spotify(
                     "En bucle",
                     f"{len(pistas_historial)} canciones que no paras de poner",
-                    ft.Colors.AMBER_400,
+                    "#1DB954",
                     ft.Icons.REPLAY_ROUNDED,
                     _play_repetidos,
                     lambda _, cola=list(pistas_historial): descargar_cola_canciones(cola, "En bucle"),
@@ -6826,7 +7404,7 @@ def main(page: ft.Page):
         f"Duración de transición: {segundos_transicion}s",
         size=13,
         weight=ft.FontWeight.BOLD,
-        color=ft.Colors.AMBER_300,
+        color="#1DB954",
     )
 
     def on_toggle_transicion_global(e):
@@ -6859,7 +7437,7 @@ def main(page: ft.Page):
         max=20,
         divisions=18,
         value=8,
-        active_color=ft.Colors.AMBER_300,
+        active_color="#1DB954",
         on_change=on_cambiar_segundos_transicion,
     )
 
@@ -6889,7 +7467,7 @@ def main(page: ft.Page):
                                     ft.Row(
                                         spacing=8,
                                         controls=[
-                                            ft.Icon(ft.Icons.TUNE_ROUNDED, color=ft.Colors.AMBER_300, size=22),
+                                            ft.Icon(ft.Icons.TUNE_ROUNDED, color="#1DB954", size=22),
                                             ft.Text("Transición entre canciones", size=15, weight=ft.FontWeight.BOLD),
                                         ],
                                     ),
@@ -6926,7 +7504,7 @@ def main(page: ft.Page):
         border_radius=20,
         bgcolor=ft.Colors.GREY_800,
         alignment=ft.Alignment.CENTER,
-        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=110, color=ft.Colors.AMBER_300),
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=110, color="#1DB954"),
     )
 
     lbl_titulo_coche = ft.Text(
@@ -6943,7 +7521,7 @@ def main(page: ft.Page):
         min=0,
         max=100,
         value=0,
-        active_color=ft.Colors.AMBER_300,
+        active_color="#1DB954",
         inactive_color=ft.Colors.GREY_700,
         on_change_start=on_slider_start,
         on_change_end=lambda e: page.run_task(on_slider_end, e),
@@ -6952,7 +7530,7 @@ def main(page: ft.Page):
     btn_play_pause_coche = ft.IconButton(
         icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
         icon_size=88,
-        icon_color=ft.Colors.AMBER_300,
+        icon_color="#1DB954",
         on_click=lambda e: page.run_task(toggle_play_pause, e),
     )
 
@@ -6983,7 +7561,7 @@ def main(page: ft.Page):
             icono_caratula_coche.content = ft.Icon(
                 ft.Icons.RADIO_ROUNDED if lbl_tiempo.value == "EN DIRECTO" else ft.Icons.ALBUM_ROUNDED,
                 size=110,
-                color=ft.Colors.RED_400 if lbl_tiempo.value == "EN DIRECTO" else ft.Colors.AMBER_300,
+                color=ft.Colors.RED_400 if lbl_tiempo.value == "EN DIRECTO" else "#1DB954",
             )
 
 
@@ -7109,7 +7687,7 @@ def main(page: ft.Page):
                                 ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
                                 ft.Tab(
                                     label="Coche",
-                                    icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color=ft.Colors.AMBER_300),
+                                    icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color="#1DB954"),
                                 ),
                                 ft.Tab(
                                     label="Opciones",
@@ -7169,7 +7747,7 @@ def main(page: ft.Page):
                 prev_txt.size = 13
             curr_item = lista_lyrics_ui.controls[nuevo_idx]
             curr_txt = curr_item.content if isinstance(curr_item, ft.Container) else curr_item
-            curr_txt.color = ft.Colors.AMBER_300
+            curr_txt.color = "#1DB954"
             curr_txt.weight = ft.FontWeight.BOLD
             curr_txt.size = 15
             indice_linea_lrc = nuevo_idx
@@ -7285,7 +7863,8 @@ def main(page: ft.Page):
                                 height=34,
                                 alignment=ft.Alignment.CENTER,
                                 ink=True,
-                                on_click=lambda _, ms_t=ms_linea: _sincronizar_linea_radio(ms_t),
+                                on_click=(lambda _, ms_t=ms_linea: _sincronizar_linea_radio(ms_t)) if es_radio_lyrics
+                                else (lambda _, ms_t=ms_linea: page.run_task(_saltar_a, ms_t)),
                                 content=ft.Text(
                                     texto,
                                     size=13,
@@ -7311,7 +7890,7 @@ def main(page: ft.Page):
         panel_lyrics_abierto = not panel_lyrics_abierto
         panel_lyrics.visible = panel_lyrics_abierto
         btn_ver_lyrics.icon = ft.Icons.LYRICS if panel_lyrics_abierto else ft.Icons.LYRICS_OUTLINED
-        btn_ver_lyrics.icon_color = ft.Colors.AMBER_300 if panel_lyrics_abierto else None
+        btn_ver_lyrics.icon_color = "#1DB954" if panel_lyrics_abierto else None
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual()
             if lbl_tiempo.value == "EN DIRECTO":
@@ -7427,7 +8006,18 @@ def main(page: ft.Page):
         lista_canciones_ui.controls.clear()
         faltan_duraciones = False
 
-        for i, archivo in enumerate(canciones_locales):
+        orden = list(range(len(canciones_locales)))
+        if orden_biblioteca == "A-Z":
+            orden.sort(key=lambda i: canciones_locales[i].lower())
+        elif orden_biblioteca == "Más escuchadas":
+            orden.sort(key=lambda i: -veces.get(_clave(canciones_locales[i]), 0))
+
+        for i in orden:
+            archivo = canciones_locales[i]
+            if lista_activa in listas and _clave(archivo) not in listas[lista_activa]:
+                continue
+            if solo_gustan and _clave(archivo) not in gustan:
+                continue
             if filtro_biblioteca and filtro_biblioteca not in archivo.lower():
                 continue
 
@@ -7457,7 +8047,7 @@ def main(page: ft.Page):
                             ft.Container(
                                 bgcolor=ft.Colors.BLACK_54,
                                 alignment=ft.Alignment.CENTER,
-                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=22, color=ft.Colors.AMBER_300),
+                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=22, color="#1DB954"),
                             ),
                         ]
                     ) if es_actual else img,
@@ -7467,7 +8057,7 @@ def main(page: ft.Page):
                     width=44,
                     height=44,
                     border_radius=6,
-                    bgcolor=ft.Colors.AMBER_400 if es_actual else ft.Colors.GREY_800,
+                    bgcolor="#1DB954" if es_actual else ft.Colors.GREY_800,
                     alignment=ft.Alignment.CENTER,
                     content=ft.Icon(
                         ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
@@ -7478,8 +8068,8 @@ def main(page: ft.Page):
 
             fila_cancion = ft.Container(
                 key=f"song_{i}",
-                bgcolor=ft.Colors.with_opacity(0.22, ft.Colors.AMBER_400) if es_actual else ft.Colors.TRANSPARENT,
-                border=ft.Border.all(1.5, ft.Colors.AMBER_400) if es_actual else None,
+                bgcolor=ft.Colors.with_opacity(0.22, "#1DB954") if es_actual else ft.Colors.TRANSPARENT,
+                border=ft.Border.all(1.5, "#1DB954") if es_actual else None,
                 border_radius=8,
                 padding=ft.Padding.symmetric(horizontal=6, vertical=2),
                 # ... resto de tu ListTile igual ...
@@ -7492,16 +8082,24 @@ def main(page: ft.Page):
                         os.path.splitext(archivo)[0],
                         size=13 if es_actual else 12,
                         weight=ft.FontWeight.BOLD if es_actual else None,
-                        color=ft.Colors.AMBER_300 if es_actual else ft.Colors.WHITE,
+                        color="#1DB954" if es_actual else ft.Colors.WHITE,
                         max_lines=1,
                         overflow=ft.TextOverflow.ELLIPSIS,
                     ),
-                    subtitle=ft.Text("▶ Reproduciendo ahora", size=10, color=ft.Colors.AMBER_200) if es_actual else None,
-                    trailing=ft.Text(
-                        dur_str,
-                        size=11,
-                        color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_400,
-                    ) if dur_str else None,
+                    subtitle=ft.Text("▶ Reproduciendo ahora", size=10, color="#1DB954") if es_actual else None,
+                    trailing=ft.Row(tight=True, spacing=0, controls=[
+                        ft.Text(dur_str, size=11, color=ft.Colors.GREY_400),
+                        ft.PopupMenuButton(items=[
+                            ft.PopupMenuItem(content=ft.Text("Reproducir a continuación"),
+                                             on_click=lambda e, n=archivo: encolar(n, True)),
+                            ft.PopupMenuItem(content=ft.Text("Añadir a la cola"),
+                                             on_click=lambda e, n=archivo: encolar(n)),
+                            ft.PopupMenuItem(content=ft.Text("Listas…"),
+                                             on_click=lambda e, n=archivo: abrir_listas(n)),
+                            ft.PopupMenuItem(content=ft.Text("Quitar de Me gusta" if ruta_completa_arch in gustan else "Me gusta"),
+                                             on_click=lambda e, n=archivo: alternar_gusta(n)),
+                        ]),
+                    ]),
                     on_click=lambda e, idx=i: page.run_task(reproducir_indice, idx),
                 ),
             )
@@ -7513,7 +8111,7 @@ def main(page: ft.Page):
                 await asyncio.sleep(0.15)
                 try:
                     lista_canciones_ui.scroll_to(
-                        offset=max(0, (indice_actual - 2) * 60),
+                        offset=max(0, (orden.index(indice_actual) - 2) * 60),
                         duration=300,
                     )
                 except Exception:
@@ -7536,13 +8134,13 @@ def main(page: ft.Page):
                         leading=ft.Icon(
                             ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
                             size=16,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_500,
+                            color="#1DB954" if es_actual else ft.Colors.GREY_500,
                         ),
                         title=ft.Text(
                             f"{i + 1}. {titulo}",
                             size=12,
                             weight=ft.FontWeight.BOLD if es_actual else None,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_200,
+                            color="#1DB954" if es_actual else ft.Colors.GREY_200,
                             max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
@@ -7563,20 +8161,20 @@ def main(page: ft.Page):
                         leading=ft.Icon(
                             ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
                             size=16,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_500,
+                            color="#1DB954" if es_actual else ft.Colors.GREY_500,
                         ),
                         title=ft.Text(
                             f"{i + 1}. {titulo}",
                             size=12,
                             weight=ft.FontWeight.BOLD if es_actual else None,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_200,
+                            color="#1DB954" if es_actual else ft.Colors.GREY_200,
                             max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
                         trailing=ft.Text(
                             dur_cola,
                             size=11,
-                            color=ft.Colors.AMBER_300 if es_actual else ft.Colors.GREY_400,
+                            color="#1DB954" if es_actual else ft.Colors.GREY_400,
                         ) if dur_cola else None,
                         on_click=lambda _, idx=i: page.run_task(reproducir_indice, idx),
                     )
@@ -7591,7 +8189,7 @@ def main(page: ft.Page):
         nonlocal panel_cola_abierto, panel_lyrics_abierto
         panel_cola_abierto = not panel_cola_abierto
         panel_cola.visible = panel_cola_abierto
-        btn_ver_cola.icon_color = ft.Colors.AMBER_300 if panel_cola_abierto else None
+        btn_ver_cola.icon_color = "#1DB954" if panel_cola_abierto else None
 
         # Cerrar lyrics si se abre la cola para que no ocupen demasiado alto
         if panel_cola_abierto and panel_lyrics_abierto:
@@ -7639,7 +8237,7 @@ def main(page: ft.Page):
         border_radius=12,
         bgcolor=ft.Colors.GREY_800,
         alignment=ft.Alignment.CENTER,
-        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=64, color=ft.Colors.AMBER_300),
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=64, color="#1DB954"),
     )
 
     lbl_titulo_expandido = ft.Text(
@@ -7658,7 +8256,7 @@ def main(page: ft.Page):
         "PITCH: 0.0%",
         size=12,
         weight=ft.FontWeight.BOLD,
-        color=ft.Colors.AMBER_300,
+        color="#1DB954",
     )
 
     async def _aplicar_pitch_al_motor():
@@ -7676,6 +8274,10 @@ def main(page: ft.Page):
                 if hasattr(audio_player, "set_playback_rate"):
                     await audio_player.set_playback_rate(factor)
                 else:
+                    if audio_player.playback_rate == factor and factor != 1.0:
+                        # Forzar el reenvío: al cambiar de canción el motor vuelve a 1x
+                        audio_player.playback_rate = factor + 0.001
+                        audio_player.update()
                     audio_player.playback_rate = factor
                 audio_player.update()
         except Exception:
@@ -7690,7 +8292,7 @@ def main(page: ft.Page):
         pitch_porcentaje = val
         signo = "+" if val > 0 else ""
         lbl_pitch_valor.value = f"PITCH: {signo}{val:.1f}%"
-        lbl_pitch_valor.color = ft.Colors.AMBER_300 if val == 0.0 else ft.Colors.CYAN_300
+        lbl_pitch_valor.color = "#1DB954" if val == 0.0 else ft.Colors.CYAN_300
         page.run_task(_aplicar_pitch_al_motor)
         page.update()
 
@@ -7699,7 +8301,7 @@ def main(page: ft.Page):
         pitch_porcentaje = 0.0
         slider_pitch.value = 0.0
         lbl_pitch_valor.value = "PITCH: 0.0%"
-        lbl_pitch_valor.color = ft.Colors.AMBER_300
+        lbl_pitch_valor.color = "#1DB954"
         page.run_task(_aplicar_pitch_al_motor)
         page.update()
 
@@ -7714,6 +8316,27 @@ def main(page: ft.Page):
         inactive_color=ft.Colors.GREY_700,
         expand=True,
         on_change=on_pitch_change,
+    )
+
+    txt_modo_sonido = ft.Text(f"SONIDO: {MODOS_SONIDO[modo_sonido][0]}", size=12)
+
+    def cambiar_modo_sonido(e=None):
+        nonlocal modo_sonido
+        claves = list(MODOS_SONIDO)
+        modo_sonido = claves[(claves.index(modo_sonido) + 1) % len(claves)]
+        try:
+            with open(ruta_modo_sonido, "w", encoding="utf-8") as fh:
+                fh.write(modo_sonido)
+            aviso = "(reinicia la app)"
+        except OSError:
+            aviso = "(no se pudo guardar)"
+        txt_modo_sonido.value = f"SONIDO: {MODOS_SONIDO[modo_sonido][0]} {aviso}"
+        page.update()
+
+    btn_modo_sonido = ft.TextButton(
+        content=txt_modo_sonido,
+        visible=bool(video_player),
+        on_click=cambiar_modo_sonido,
     )
 
     control_pitch_dj = ft.Container(
@@ -7746,6 +8369,7 @@ def main(page: ft.Page):
                     ],
                 ),
                 slider_pitch,
+                btn_modo_sonido,
             ],
         ),
     )
@@ -7820,7 +8444,7 @@ def main(page: ft.Page):
         controls=[
             ft.Container(
                 content=ft.Row([
-                    ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color=ft.Colors.AMBER_300),
+                    ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color="#1DB954"),
                     ft.Container(content=lbl_cancion_actual, expand=True),
                 ], spacing=6),
                 expand=True,
@@ -7828,6 +8452,8 @@ def main(page: ft.Page):
                 on_click=toggle_panel_caratula,
                 tooltip="Toca para ver carátula y velocidad",
             ),
+            lbl_calidad,
+            btn_gusta,
             btn_ver_lyrics,
             lbl_tiempo,
         ],
@@ -7841,11 +8467,11 @@ def main(page: ft.Page):
             btn_ver_cola,
         ],
         alignment=ft.MainAxisAlignment.CENTER,
-        spacing=8,
+        spacing=0,
     )
 
     fila_controles_derechos = ft.Row(
-        [btn_repetir],
+        [btn_aleatorio, btn_repetir],
         spacing=0,
         tight=True,
     )
@@ -8053,6 +8679,8 @@ def main(page: ft.Page):
             # pass
         # escanear_canciones()
         nonlocal modo_aleatorio, modo_repetir, transicion_activa, segundos_transicion  # <-- Añade las dos nuevas variables aquí
+        if await prefs.get("modo_aleatorio"):
+            toggle_aleatorio()
         rep_guardado = await prefs.get("modo_repetir")
         if rep_guardado in ("all", "one", "none") and rep_guardado != modo_repetir:
             while modo_repetir != rep_guardado:
@@ -8078,6 +8706,13 @@ def main(page: ft.Page):
         # ------------------------------------
 
         carpeta_guardada = await prefs.get("ultima_carpeta")
+        if page.web:
+            # El puerto cambia en cada arranque y el navegador olvida: se lee del disco
+            try:
+                with open(ruta_ultima, encoding="utf-8") as fh:
+                    carpeta_guardada = fh.read().strip()
+            except OSError:
+                pass
         carpeta_music = os.path.join(raiz_storage, "Music")
 
 
@@ -8119,17 +8754,58 @@ def main(page: ft.Page):
                     await audio_player.seek(destino)
 
 
+    ruta_para_ti = os.path.join(raiz_assets, ".para_ti.json")
+
+    def _con_cache(clave, funcion):
+        def _envuelta(artistas):
+            k = clave + "_".join(sorted(x.lower() for x in artistas))
+            guardada = cache_colas_para_ti.get(k)
+            if guardada and time.monotonic() < guardada[1]:
+                return list(guardada[0])
+            cola = funcion(artistas)
+            if cola:
+                cache_colas_para_ti[k] = (list(cola), time.monotonic() + 3600)
+            return cola
+        return _envuelta
+
+    _obtener_radar_novedades = _con_cache("radar_", _obtener_radar_novedades)
+    _obtener_sesiones_nuevas_favoritos = _con_cache("sesiones_", _obtener_sesiones_nuevas_favoritos)
+
     async def _precalentar_para_ti_bg():
-        await asyncio.sleep(1.5)
+        # 1) Al instante: las listas guardadas la última vez
+        fecha = time.time()
         try:
-            await asyncio.to_thread(_obtener_top_spotify_es)
-            artistas_top = _extraer_artistas_favoritos()
-            if len(artistas_top) >= 2:
-                await asyncio.to_thread(_obtener_canciones_sueltas_spotify, list(artistas_top[:3]))
-            for art in artistas_top[:3]:
-                await asyncio.to_thread(_obtener_canciones_sueltas_spotify, [art])
-        except Exception:
+            with open(ruta_para_ti, encoding="utf-8") as fh:
+                datos = json.load(fh)
+            # Pasadas 12 h se descartan para que las listas se renueven
+            if time.time() - datos["fecha"] < 43200:
+                fecha = datos["fecha"]
+                for k, cola in datos["listas"].items():
+                    cola = [tuple(x) if isinstance(x, list) else x for x in cola]
+                    cache_colas_para_ti[k] = (cola, time.monotonic() + 3600)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
+        # 2) En segundo plano: completar las que falten, todas a la vez
+        artistas = _extraer_artistas_favoritos()
+        trabajos = [asyncio.to_thread(_obtener_top_spotify_es)]
+        if artistas:
+            top = list(artistas[:3])
+            trabajos += [asyncio.to_thread(_obtener_canciones_sueltas_spotify, [x]) for x in top]
+            if len(top) >= 2:
+                trabajos.append(asyncio.to_thread(_obtener_canciones_sueltas_spotify, top))
+            trabajos.append(asyncio.to_thread(_obtener_radar_novedades, list(artistas)))
+            trabajos.append(asyncio.to_thread(_obtener_sesiones_nuevas_favoritos, list(artistas)))
+        await asyncio.gather(*trabajos, return_exceptions=True)
+        try:
+            with open(ruta_para_ti, "w", encoding="utf-8") as fh:
+                json.dump({"fecha": fecha, "listas": {k: v[0] for k, v in cache_colas_para_ti.items()}}, fh)
+        except (OSError, TypeError):
+            pass
+        # 3) Preparar el enlace de la primera canción de las primeras listas
+        primeras = [v[0][0] for v in list(cache_colas_para_ti.values())[:5] if v[0]]
+        for item in primeras:
+            if isinstance(item, tuple) and str(item[0]).startswith(("http", "ytsearch")):
+                await asyncio.to_thread(_resolver_directo, item[0])
 
 
 
