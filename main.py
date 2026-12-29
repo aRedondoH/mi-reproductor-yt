@@ -3009,29 +3009,51 @@ def main(page: ft.Page):
     proxy_directo = None
     tareas_cache = set()
 
+    ruta_ids_yt = os.path.join(raiz_assets, ".ids_youtube.json")
+    try:
+        with open(ruta_ids_yt, encoding="utf-8") as fh:
+            ids_yt = dict(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        ids_yt = {}              # búsqueda -> vídeo encontrado (no hay que volver a buscar)
+    cerrojos_yt = {}             # evita resolver dos veces a la vez la misma canción
+    ydl_por_hilo = threading.local()
+
     def _resolver_directo(url):
-        dato = urls_directas.get(url)
-        if dato and time.monotonic() < dato[4]:
-            return dato
-        consulta = url
-        if url.startswith("ytsearch"):
-            consulta = "ytsearch1:" + url.split(":", 1)[1] + " audio"
-        opciones = {
-            "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]",
-            "quiet": True, "no_warnings": True, "noplaylist": True,
-            "socket_timeout": 10, "logger": _LoggerSilencioso(),
-        }
-        try:
-            with yt_dlp.YoutubeDL(opciones) as ydl:
-                info = ydl.extract_info(consulta, download=False)
-            if "entries" in info:
-                info = next(x for x in info["entries"] if x)
-            dato = (info["url"], dict(info.get("http_headers") or {}), info.get("title", ""),
-                    int((info.get("duration") or 0) * 1000), time.monotonic() + 3600)
-        except Exception:
+        with cerrojos_yt.setdefault(url, threading.Lock()):
+            dato = urls_directas.get(url)
+            if dato and time.monotonic() < dato[4]:
+                return dato
+            ydl = getattr(ydl_por_hilo, "ydl", None)
+            if ydl is None:      # reutilizarlo ahorra preparar el extractor en cada canción
+                ydl = ydl_por_hilo.ydl = yt_dlp.YoutubeDL({
+                    "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]",
+                    "quiet": True, "no_warnings": True, "noplaylist": True,
+                    "socket_timeout": 10, "logger": _LoggerSilencioso(),
+                    "extractor_args": {"youtube": {"skip": ["hls", "dash", "translated_subs"]}},
+                })
+            busqueda = url
+            if url.startswith("ytsearch"):
+                busqueda = "ytsearch1:" + url.split(":", 1)[1] + " audio"
+            conocida = ids_yt.get(url)
+            for consulta in ([conocida, busqueda] if conocida else [busqueda]):
+                try:
+                    info = ydl.extract_info(consulta, download=False)
+                    if "entries" in info:
+                        info = next(x for x in info["entries"] if x)
+                    dato = (info["url"], dict(info.get("http_headers") or {}), info.get("title", ""),
+                            int((info.get("duration") or 0) * 1000), time.monotonic() + 3600)
+                except Exception:
+                    continue
+                urls_directas[url] = dato
+                if url.startswith("ytsearch") and info.get("webpage_url"):
+                    ids_yt[url] = info["webpage_url"]
+                    try:
+                        with open(ruta_ids_yt, "w", encoding="utf-8") as fh:
+                            json.dump(dict(ids_yt), fh)
+                    except (OSError, RuntimeError):
+                        pass
+                return dato
             return None
-        urls_directas[url] = dato
-        return dato
 
     archivos_web = {}   # clave aleatoria -> ruta del archivo
 
@@ -3224,9 +3246,8 @@ def main(page: ft.Page):
             await obtener_archivo_cache_yt(url_pista)
             if token_esperado == token_cola_stream:
                 await _sincronizar_playlist_stream_nativa(token_esperado)
-
-
-
+        if token_esperado == token_cola_stream and total > 2:
+            await asyncio.to_thread(_resolver_directo, videos_yt_actuales[(indice_video_yt + 2) % total][0])
 
             
     def limpiar_temporales_stream():
@@ -6152,6 +6173,7 @@ def main(page: ft.Page):
 
 
 
+    listas_para_precargar = []
     cache_colas_para_ti = {}  # clave -> (lista_canciones, timestamp_expira)
 
     def _obtener_canciones_sueltas_spotify(artistas_lista):
@@ -7332,6 +7354,11 @@ def main(page: ft.Page):
             ("Progressive House", "Eric Prydz, Hernan Cattaneo, Miss Monique, Guy J", ft.Colors.INDIGO_400, ["#4F46E5", "#311042", "#090D16"], ft.Icons.WAVES_ROUNDED, ["Eric Prydz", "Miss Monique", "Hernan Cattaneo", "Guy J"]),
             ("Tech House", "Fisher, John Summit, Dom Dolla, Mau P", ft.Colors.ORANGE_400, ["#EA580C", "#7C2D12", "#090D16"], ft.Icons.SPEAKER_ROUNDED, ["Fisher", "John Summit", "Dom Dolla", "Mau P"]),
             ("Hard Techno", "Charlotte de Witte, Amelie Lens, I Hate Models, Nico Moreno", ft.Colors.RED_500, ["#DC2626", "#450A0A", "#090D16"], ft.Icons.BOLT_ROUNDED, ["Charlotte de Witte", "Amelie Lens", "I Hate Models", "Nico Moreno"]),
+        ]
+        listas_para_precargar[:] = [g[5] for g in generos_electronicos] + [
+            mood_artistas,
+            ["Afro House", "Melodic Techno", "Keinemusik"],
+            ["Bad Bunny", "Feid", "Quevedo", "Karol G"],
         ]
 
         tarjetas_generos_club = [
@@ -8905,32 +8932,35 @@ def main(page: ft.Page):
                     cache_colas_para_ti[k] = (cola, time.monotonic() + 3600)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        # 2) En segundo plano: completar las que falten, todas a la vez
+        # 2) En segundo plano: cada lista y, en cuanto llega, el audio de su primera canción
         artistas = _extraer_artistas_favoritos()
-        trabajos = [asyncio.to_thread(_obtener_top_spotify_es)]
+        turno_listas = asyncio.Semaphore(3)
+        turno_audio = asyncio.Semaphore(1)   # de una en una para no frenar lo que pulses
+
+        async def _preparar(funcion, *args):
+            try:
+                async with turno_listas:
+                    cola = await asyncio.to_thread(funcion, *args)
+                if cola:
+                    async with turno_audio:
+                        await asyncio.to_thread(_resolver_directo, cola[0][0])
+            except Exception:
+                pass
+
+        trabajos = [_preparar(_obtener_top_spotify_es)]
+        grupos = list(listas_para_precargar)
         if artistas:
             top = list(artistas[:3])
-            trabajos += [asyncio.to_thread(_obtener_canciones_sueltas_spotify, [x]) for x in top]
-            if len(top) >= 2:
-                trabajos.append(asyncio.to_thread(_obtener_canciones_sueltas_spotify, top))
-            trabajos.append(asyncio.to_thread(_obtener_radar_novedades, list(artistas)))
-            trabajos.append(asyncio.to_thread(_obtener_sesiones_nuevas_favoritos, list(artistas)))
-        await asyncio.gather(*trabajos, return_exceptions=True)
+            grupos = [top] + [[x] for x in top] + grupos
+            trabajos.append(_preparar(_obtener_radar_novedades, list(artistas)))
+            trabajos.append(_preparar(_obtener_sesiones_nuevas_favoritos, list(artistas)))
+        trabajos += [_preparar(_obtener_canciones_sueltas_spotify, list(g)) for g in grupos]
+        await asyncio.gather(*trabajos)
         try:
             with open(ruta_para_ti, "w", encoding="utf-8") as fh:
                 json.dump({"fecha": fecha, "listas": {k: v[0] for k, v in cache_colas_para_ti.items()}}, fh)
         except (OSError, TypeError):
             pass
-        # 3) Preparar el enlace de la primera canción de las primeras listas
-        primeras = [v[0][0] for v in list(cache_colas_para_ti.values())[:5] if v[0]]
-        for item in primeras:
-            if isinstance(item, tuple) and str(item[0]).startswith(("http", "ytsearch")):
-                await asyncio.to_thread(_resolver_directo, item[0])
-
-
-
-
-
 
 
 
