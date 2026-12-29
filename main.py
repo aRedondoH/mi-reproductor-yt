@@ -80,7 +80,7 @@ def main(page: ft.Page):
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#121212"
-    page.theme = page.dark_theme = ft.Theme(color_scheme_seed="#1DB954")
+    page.theme = page.dark_theme = ft.Theme(color_scheme_seed="#81C8A0")
     page.padding = 0
     
     if page.web and os.environ.get("SPACE_ID"):
@@ -398,12 +398,12 @@ def main(page: ft.Page):
 
     lbl_cancion_actual = ft.Text("Ninguna canción", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.WHITE, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
     lbl_tiempo = ft.Text("00:00 / 00:00", size=11, color=ft.Colors.GREY_400)
-    barra_carga_stream = ft.ProgressBar(height=2, color=ft.Colors.GREEN_400, bgcolor=ft.Colors.TRANSPARENT, visible=False)
+    barra_carga_stream = ft.ProgressBar(height=2, color="#81C8A0", bgcolor=ft.Colors.TRANSPARENT, visible=False)
     slider_progreso = ft.Slider(
         min=0,
         max=100,
         value=0,
-        active_color=ft.Colors.GREEN_400,
+        active_color="#81C8A0",
         inactive_color=ft.Colors.GREY_800,
         thumb_color=ft.Colors.WHITE,
         expand=True,
@@ -671,13 +671,13 @@ def main(page: ft.Page):
     def _pintar_gusta():
         si = 0 <= indice_actual < len(canciones_locales) and _clave(canciones_locales[indice_actual]) in gustan
         btn_gusta.icon = ft.Icons.FAVORITE_ROUNDED if si else ft.Icons.FAVORITE_BORDER_ROUNDED
-        btn_gusta.icon_color = "#1DB954" if si else ft.Colors.GREY_400
+        btn_gusta.icon_color = "#81C8A0" if si else ft.Colors.GREY_400
 
     def encolar(nombre, primero=False):
         cola_usuario.insert(0 if primero else len(cola_usuario), nombre)
         _aviso("Sonará a continuación" if primero else "Añadida a la cola")
 
-    lbl_calidad = ft.Text("", size=10, color="#1DB954")
+    lbl_calidad = ft.Text("", size=10, color="#81C8A0")
 
     def _leer_calidad(ruta):
         ext = os.path.splitext(ruta)[1][1:].upper()
@@ -702,7 +702,7 @@ def main(page: ft.Page):
         nonlocal modo_aleatorio
         modo_aleatorio = not modo_aleatorio
         sonadas.clear()
-        btn_aleatorio.icon_color = "#1DB954" if modo_aleatorio else ft.Colors.GREY_500
+        btn_aleatorio.icon_color = "#81C8A0" if modo_aleatorio else ft.Colors.GREY_500
         page.run_task(prefs.set, "modo_aleatorio", modo_aleatorio)
         page.update()
 
@@ -720,11 +720,11 @@ def main(page: ft.Page):
 
         if modo_repetir == "one":
             btn_repetir.icon = ft.Icons.REPEAT_ONE_ROUNDED
-            btn_repetir.icon_color = "#1DB954"
+            btn_repetir.icon_color = "#81C8A0"
             btn_repetir.tooltip = "Repetir: Canción actual"
         elif modo_repetir == "all":
             btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
-            btn_repetir.icon_color = "#1DB954"
+            btn_repetir.icon_color = "#81C8A0"
             btn_repetir.tooltip = "Repetir: Toda la lista"
         else:
             btn_repetir.icon = ft.Icons.REPEAT_ROUNDED
@@ -913,7 +913,7 @@ def main(page: ft.Page):
     btn_repetir = ft.IconButton(
         icon=ft.Icons.REPEAT_ROUNDED,
         icon_size=22,
-        icon_color="#1DB954",
+        icon_color="#81C8A0",
         tooltip="Repetir: Toda la lista",
         on_click=toggle_repetir,
     )
@@ -1378,7 +1378,7 @@ def main(page: ft.Page):
                 ruta_sub = os.path.join(ruta_actual, sub)
                 chips_carpetas.append(
                     ft.Chip(
-                        leading=ft.Icon(ft.Icons.FOLDER, size=14, color="#1DB954"),
+                        leading=ft.Icon(ft.Icons.FOLDER, size=14, color="#81C8A0"),
                         label=ft.Text(sub, size=11),
                         on_click=lambda _, r=ruta_sub: establecer_carpeta(r),
                     )
@@ -1397,7 +1397,7 @@ def main(page: ft.Page):
                             ft.Text(
                                 f"No se ven canciones en '{os.path.basename(ruta_actual)}'. "
                                 "En Android 14/15 debes conceder acceso o elegir tu carpeta de música:",
-                                color="#1DB954",
+                                color="#81C8A0",
                                 size=12,
                             ),
                             ft.Button(
@@ -1881,20 +1881,40 @@ def main(page: ft.Page):
     btn_caratulas = ft.Button("Carátulas", icon=ft.Icons.IMAGE_SEARCH, on_click=iniciar_descarga_caratulas)
     btn_lyrics = ft.Button("Lyrics", icon=ft.Icons.LYRICS, on_click=iniciar_descarga_lyrics)
 
+    def _icono(icono, ayuda, accion, texto_estado=None):
+        async def _pulsar(e):
+            resultado = accion()
+            if asyncio.iscoroutine(resultado):
+                await resultado
+            if texto_estado:
+                _aviso(texto_estado.value)
+        return ft.IconButton(icon=icono, tooltip=ayuda, icon_size=22, width=40, height=40, padding=0, on_click=_pulsar)
+
+    def _alternar_solo_gustan():
+        cambiar_solo_gustan()
+        btn_solo_gustan.icon = ft.Icons.FAVORITE if solo_gustan else ft.Icons.FAVORITE_BORDER
+        page.update()
+
+    btn_solo_gustan = _icono(ft.Icons.FAVORITE_BORDER, "Tus me gusta", _alternar_solo_gustan)
+    fila_iconos_musica = ft.Row([
+        _icono(ft.Icons.FOLDER_OPEN, "Elegir carpeta", abrir_selector_carpeta),
+        _icono(ft.Icons.IMAGE_SEARCH, "Carátulas", lambda: None if btn_caratulas.disabled else iniciar_descarga_caratulas()),
+        _icono(ft.Icons.LYRICS, "Letras", lambda: None if btn_lyrics.disabled else iniciar_descarga_lyrics()),
+        _icono(ft.Icons.REFRESH, "Actualizar", escanear_canciones),
+        btn_solo_gustan,
+        _icono(ft.Icons.SORT, "Orden", cambiar_orden, txt_orden),
+        _icono(ft.Icons.QUEUE_MUSIC, "Listas", abrir_listas),
+        _icono(ft.Icons.AUTO_AWESOME, "Mi Flow", iniciar_flow),
+        _icono(ft.Icons.BEDTIME, "Temporizador de apagado", cambiar_apagado, txt_apagado),
+    ], spacing=0, alignment=ft.MainAxisAlignment.SPACE_BETWEEN, scroll=ft.ScrollMode.AUTO)
+
     vista_biblioteca = ft.Container(
         padding=ft.Padding.symmetric(horizontal=12, vertical=8),
         expand=True,
         content=ft.Column([
-            ft.Row([
-                ft.Button("Elegir carpeta", icon=ft.Icons.FOLDER_OPEN, on_click=lambda _: page.run_task(abrir_selector_carpeta)),
-                btn_caratulas,
-                btn_lyrics,
-                ft.IconButton(icon=ft.Icons.REFRESH, tooltip="Actualizar", on_click=escanear_canciones),
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
-            ft.Row([ft.Icon(ft.Icons.FOLDER, size=14, color=ft.Colors.GREY_400), lbl_ruta_actual]),
+            fila_iconos_musica,
             fila_subcarpetas_ui,
             txt_filtro_musica,
-            fila_filtros,
             ft.Divider(height=1),
             lista_canciones_ui
         ], expand=True, spacing=8)
@@ -1921,7 +1941,7 @@ def main(page: ft.Page):
         if fuente_busqueda == "youtube":
             fuente_busqueda = "spotify"
             btn_fuente_busqueda.icon = ft.Icons.ALBUM
-            btn_fuente_busqueda.icon_color = ft.Colors.GREEN_400
+            btn_fuente_busqueda.icon_color = "#81C8A0"
             btn_fuente_busqueda.tooltip = "Buscando en Spotify (pulsa para cambiar a YouTube)"
             busqueda_input.label = "Buscar en Spotify"
             busqueda_input.hint_text = "Canciones o playlists en Spotify..."
@@ -2354,6 +2374,9 @@ def main(page: ft.Page):
         on_duration_change=on_video_duration_change,
         on_complete=on_video_complete,
     ) if (ftv and es_android) else None
+    if video_player:
+        # Por defecto flet-video pausa al bloquear la pantalla o salir de la app
+        video_player.pause_upon_entering_background_mode = False
 
 
 
@@ -3328,7 +3351,8 @@ def main(page: ft.Page):
                         modo_video_yt = True
 
                         idx_nativo = (indice_video_yt - base_idx_stream_nativa) if indice_video_yt >= base_idx_stream_nativa else -1
-                        if 0 <= idx_nativo < len(video_player.playlist or []):
+                        cola_nativa = video_player.playlist or []
+                        if 0 <= idx_nativo < len(cola_nativa) and cola_nativa[idx_nativo].resource == stream_url:
                             await video_player.jump_to(idx_nativo)
                             await video_player.play()
                         else:
@@ -3551,7 +3575,7 @@ def main(page: ft.Page):
                             content_padding=ft.Padding.symmetric(horizontal=4, vertical=2),
                             leading=portada,
                             title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                            subtitle=ft.Text(subtitulo, size=11, color="#1DB954"),
+                            subtitle=ft.Text(subtitulo, size=11, color="#81C8A0"),
                             on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, limitar_hilos_descarga()),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
@@ -3820,7 +3844,7 @@ def main(page: ft.Page):
                 alignment=ft.Alignment.CENTER,
                 content=ft.Image(src=cover, width=48, height=48, fit=ft.BoxFit.COVER)
                 if cover
-                else ft.Icon(ft.Icons.QUEUE_MUSIC, color=ft.Colors.GREEN_400),
+                else ft.Icon(ft.Icons.QUEUE_MUSIC, color="#81C8A0"),
             )
 
             nuevos_controles.append(
@@ -3871,7 +3895,7 @@ def main(page: ft.Page):
                 alignment=ft.Alignment.CENTER,
                 content=ft.Image(src=cover, width=48, height=48, fit=ft.BoxFit.COVER)
                 if cover
-                else ft.Icon(ft.Icons.MUSIC_NOTE, color=ft.Colors.GREEN_400),
+                else ft.Icon(ft.Icons.MUSIC_NOTE, color="#81C8A0"),
             )
 
             nuevos_controles.append(
@@ -4173,7 +4197,7 @@ def main(page: ft.Page):
                     pass
 
             radio_sleep_tarea = page.run_task(_esperar_y_apagar)
-            btn_sleep_radio.icon_color = "#1DB954"
+            btn_sleep_radio.icon_color = "#81C8A0"
             lbl_estado_radio.value = f"⏱ Apagado automático en {minutos} min"
             _cerrar()
 
@@ -4216,9 +4240,9 @@ def main(page: ft.Page):
             es_fav = (tarjeta.data in radios_favoritas)
             tarjeta.border = ft.Border.all(
                 2 if es_activa else 1,
-                "#1DB954" if es_activa else ft.Colors.GREY_800,
+                "#81C8A0" if es_activa else ft.Colors.GREY_800,
             )
-            tarjeta.bgcolor = "#1DB954" if es_activa else ft.Colors.GREY_900
+            tarjeta.bgcolor = "#81C8A0" if es_activa else ft.Colors.GREY_900
             col = tarjeta.content
             if isinstance(col, ft.Column) and col.controls:
                 stack_logo = col.controls[0].content
@@ -4228,7 +4252,7 @@ def main(page: ft.Page):
                     if len(stack_logo.controls) > 2:
                         btn_fav = stack_logo.controls[2]
                         btn_fav.icon = ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED
-                        btn_fav.icon_color = "#1DB954" if es_fav else ft.Colors.GREY_400
+                        btn_fav.icon_color = "#81C8A0" if es_fav else ft.Colors.GREY_400
                         
                         
     def _resolver_url_stream_directa(url_raw, ctx):
@@ -4651,7 +4675,7 @@ def main(page: ft.Page):
             ft.Container(
                 padding=20,
                 alignment=ft.Alignment.CENTER,
-                content=ft.ProgressRing(color="#1DB954"),
+                content=ft.ProgressRing(color="#81C8A0"),
             )
         ]
         page.update()
@@ -4727,14 +4751,14 @@ def main(page: ft.Page):
                     width=20,
                     height=20,
                     border_radius=10,
-                    bgcolor="#1DB954",
+                    bgcolor="#81C8A0",
                     alignment=ft.Alignment.CENTER,
                     content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=13, color=ft.Colors.BLACK),
                 )
                 btn_estrella = ft.IconButton(
                     icon=ft.Icons.STAR_ROUNDED if es_fav else ft.Icons.STAR_OUTLINE_ROUNDED,
                     icon_size=18,
-                    icon_color="#1DB954" if es_fav else ft.Colors.GREY_400,
+                    icon_color="#81C8A0" if es_fav else ft.Colors.GREY_400,
                     tooltip="Añadir o quitar de favoritas",
                     padding=0,
                     width=24,
@@ -4746,10 +4770,10 @@ def main(page: ft.Page):
                 items.append(
                     ft.Container(
                         data=stream,
-                        bgcolor="#1DB954" if es_activa else ft.Colors.GREY_900,
+                        bgcolor="#81C8A0" if es_activa else ft.Colors.GREY_900,
                         border=ft.Border.all(
                             2 if es_activa else 1,
-                            "#1DB954" if es_activa else ft.Colors.GREY_800,
+                            "#81C8A0" if es_activa else ft.Colors.GREY_800,
                         ),
                         border_radius=12,
                         padding=8,
@@ -4934,7 +4958,7 @@ def main(page: ft.Page):
                 panel_lyrics_abierto = True
                 panel_lyrics.visible = True
                 btn_ver_lyrics.icon = ft.Icons.LYRICS
-                btn_ver_lyrics.icon_color = "#1DB954"
+                btn_ver_lyrics.icon_color = "#81C8A0"
                 cargar_lyrics_cancion_actual(titulo_custom=q)
 
 
@@ -4998,7 +5022,7 @@ def main(page: ft.Page):
                                 txt_buscar_radio,
                                 ft.IconButton(
                                     icon=ft.Icons.SEARCH,
-                                    bgcolor="#1DB954",
+                                    bgcolor="#81C8A0",
                                     icon_color=ft.Colors.BLACK,
                                     tooltip="Buscar emisora",
                                     on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
@@ -5757,7 +5781,7 @@ def main(page: ft.Page):
         nonlocal playlists_spotify_cargadas  
         playlists_spotify_cargadas = []      
         lista_spotify_ui.controls = [
-            ft.Container(padding=20, alignment=ft.Alignment.CENTER, content=ft.ProgressRing(color=ft.Colors.GREEN_400))
+            ft.Container(padding=20, alignment=ft.Alignment.CENTER, content=ft.ProgressRing(color="#81C8A0"))
         ]
         page.update()
 
@@ -5795,7 +5819,7 @@ def main(page: ft.Page):
                         playlists_spotify_cargadas.append((uri, nombre))
                     items_ui.append(
                         ft.ListTile(
-                            leading=ft.Icon(ft.Icons.FAVORITE, color=ft.Colors.GREEN_400),
+                            leading=ft.Icon(ft.Icons.FAVORITE, color="#81C8A0"),
                             title=ft.Text(nombre, weight=ft.FontWeight.BOLD),
                             subtitle=ft.Text(f"{total_pistas} canciones", size=12, color=ft.Colors.GREY_400),
                             trailing=ft.IconButton(
@@ -5823,7 +5847,7 @@ def main(page: ft.Page):
                             content=ft.Image(src=cover, width=42, height=42, fit=ft.BoxFit.COVER),
                         )
                         if cover
-                        else ft.Icon(ft.Icons.QUEUE_MUSIC, color=ft.Colors.GREEN_400)
+                        else ft.Icon(ft.Icons.QUEUE_MUSIC, color="#81C8A0")
                     )
 
                     items_ui.append(
@@ -5854,7 +5878,7 @@ def main(page: ft.Page):
                     content=ft.Button(
                         "Conectar con cookie sp_dc",
                         icon=ft.Icons.COOKIE,
-                        bgcolor=ft.Colors.GREEN_600,
+                        bgcolor="#81C8A0",
                         color=ft.Colors.WHITE,
                         on_click=lambda _: page.run_task(iniciar_login_spotify),
                     ),
@@ -5882,7 +5906,7 @@ def main(page: ft.Page):
                                         ft.Button(
                                             "Conectar Spotify",
                                             icon=ft.Icons.LOGIN,
-                                            bgcolor=ft.Colors.GREEN_600,
+                                            bgcolor="#81C8A0",
                                             color=ft.Colors.WHITE,
                                             on_click=lambda e: page.run_task(iniciar_login_spotify, e),
                                         ),
@@ -5953,13 +5977,13 @@ def main(page: ft.Page):
             fecha = item.get("fecha", "")
 
             if tipo == "local":
-                icono = ft.Icon(ft.Icons.MUSIC_NOTE, color="#1DB954")
+                icono = ft.Icon(ft.Icons.MUSIC_NOTE, color="#81C8A0")
                 sub = f"Local • {fecha}"
             elif tipo == "radio":
                 icono = ft.Icon(ft.Icons.RADIO, color=ft.Colors.RED_400)
                 sub = f"Radio • {fecha}"
             else:
-                icono = ft.Icon(ft.Icons.ONDEMAND_VIDEO, color=ft.Colors.GREEN_400)
+                icono = ft.Icon(ft.Icons.ONDEMAND_VIDEO, color="#81C8A0")
                 sub = f"Streaming • {fecha}"
 
             async def _reproducir_desde_historial(_, t=titulo, tp=tipo, rec=recurso):
@@ -6550,7 +6574,7 @@ def main(page: ft.Page):
                     right=8, bottom=8,
                     width=38, height=38,
                     border_radius=19,
-                    bgcolor=ft.Colors.GREEN_500,
+                    bgcolor="#81C8A0",
                     alignment=ft.Alignment.CENTER,
                     shadow=ft.BoxShadow(blur_radius=10, color=ft.Colors.BLACK_87),
                     content=ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color=ft.Colors.BLACK, size=26),
@@ -6788,7 +6812,7 @@ def main(page: ft.Page):
         chips_famosos = [
             ft.Chip(
                 label=ft.Text(nom, size=12),
-                leading=ft.Icon(ft.Icons.STAR_ROUNDED, size=15, color="#1DB954"),
+                leading=ft.Icon(ft.Icons.STAR_ROUNDED, size=15, color="#81C8A0"),
                 on_click=lambda _, a=nom: _lanzar(a),
             )
             for nom in famosos_ejemplo
@@ -6797,7 +6821,7 @@ def main(page: ft.Page):
         chips_tus_artistas = [
             ft.Chip(
                 label=ft.Text(art, size=12),
-                leading=ft.Icon(ft.Icons.PERSON_ROUNDED, size=15, color=ft.Colors.GREEN_400),
+                leading=ft.Icon(ft.Icons.PERSON_ROUNDED, size=15, color="#81C8A0"),
                 on_click=lambda _, a=art: _lanzar(a),
             )
             for art in artistas_sugeridos
@@ -7187,14 +7211,14 @@ def main(page: ft.Page):
                 end=ft.Alignment.BOTTOM_RIGHT,
                 colors=["#1E3A2F", "#121212"],
             ),
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.GREEN_400)),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, "#81C8A0")),
             content=ft.Column(
                 spacing=8,
                 controls=[
                     ft.Row(
                         spacing=6,
                         controls=[
-                            ft.Icon(ft.Icons.AUTO_AWESOME, color=ft.Colors.GREEN_400, size=18),
+                            ft.Icon(ft.Icons.AUTO_AWESOME, color="#81C8A0", size=18),
                             ft.Text("Crea tu sesión a medida", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
                         ],
                     ),
@@ -7204,7 +7228,7 @@ def main(page: ft.Page):
                             txt_prompt_mix,
                             ft.IconButton(
                                 icon=ft.Icons.PLAY_ARROW_ROUNDED,
-                                bgcolor=ft.Colors.GREEN_500,
+                                bgcolor="#81C8A0",
                                 icon_color=ft.Colors.BLACK,
                                 tooltip="Reproducir mix",
                                 on_click=lambda _: page.run_task(reproducir_mix_prompt, txt_prompt_mix.value, False),
@@ -7229,9 +7253,9 @@ def main(page: ft.Page):
         tarjetas_mixes = []
         paleta_spotify = [
             ft.Colors.CYAN_400,
-            "#1DB954",
+            "#81C8A0",
             ft.Colors.PINK_400,
-            ft.Colors.GREEN_400,
+            "#81C8A0",
             ft.Colors.DEEP_ORANGE_400,
             ft.Colors.PURPLE_300,
         ]
@@ -7288,7 +7312,7 @@ def main(page: ft.Page):
             mood_titulo = "Energía de mañana"
             mood_sub = "Ritmos activos para arrancar el día"
             mood_artistas = ["Fred again..", "Kaytranada", "Disclosure", "Calvin Harris"]
-            mood_color = "#1DB954"
+            mood_color = "#81C8A0"
         elif 14 <= hora_actual < 21:
             mood_titulo = "Tarde Chill & Groove"
             mood_sub = "Melodic, Afro House y ambiente relajado"
@@ -7301,7 +7325,7 @@ def main(page: ft.Page):
             mood_color = ft.Colors.DEEP_PURPLE_500
             
         generos_electronicos = [
-            ("Afro House", "Keinemusik, Black Coffee, Hugel, Moojo", "#1DB954", ["#D97706", "#78350F", "#090D16"], ft.Icons.WB_TWILIGHT_ROUNDED, ["Keinemusik", "Black Coffee", "Hugel", "Francis Mercier"]),
+            ("Afro House", "Keinemusik, Black Coffee, Hugel, Moojo", "#81C8A0", ["#D97706", "#78350F", "#090D16"], ft.Icons.WB_TWILIGHT_ROUNDED, ["Keinemusik", "Black Coffee", "Hugel", "Francis Mercier"]),
             ("Melodic Techno", "Anyma, Tale Of Us, ARTBAT, Massano", ft.Colors.CYAN_400, ["#0891B2", "#1E1B4B", "#090D16"], ft.Icons.AUTO_AWESOME_ROUNDED, ["Anyma", "ARTBAT", "Massano", "Stephan Bodzin"]),
             ("Deep House", "Ben Böhmer, Nora En Pure, Lane 8, Tinlicker", ft.Colors.TEAL_400, ["#0D9488", "#134E4A", "#090D16"], ft.Icons.WATER_ROUNDED, ["Ben Böhmer", "Nora En Pure", "Lane 8", "Tinlicker"]),
             ("Organic House", "Sébastien Léger, Tim Green, Bedouin, Roy Rosenfeld", ft.Colors.LIGHT_GREEN_400, ["#65A30D", "#365314", "#090D16"], ft.Icons.SPA_ROUNDED, ["Sébastien Léger", "Tim Green", "Bedouin", "Roy Rosenfeld"]),
@@ -7377,7 +7401,7 @@ def main(page: ft.Page):
             _crear_tarjeta_cuadrada_spotify(
                 "Top 50: España",
                 "Las canciones más escuchadas hoy en España",
-                ft.Colors.GREEN_500,
+                "#81C8A0",
                 ft.Icons.TRENDING_UP_ROUNDED,
                 lambda _: page.run_task(reproducir_top_spotify),
                 lambda _: page.run_task(descargar_top_spotify),
@@ -7409,7 +7433,7 @@ def main(page: ft.Page):
                 _crear_tarjeta_cuadrada_spotify(
                     "En bucle",
                     f"{len(pistas_historial)} canciones que no paras de poner",
-                    "#1DB954",
+                    "#81C8A0",
                     ft.Icons.REPLAY_ROUNDED,
                     _play_repetidos,
                     lambda _, cola=list(pistas_historial): descargar_cola_canciones(cola, "En bucle"),
@@ -7471,7 +7495,7 @@ def main(page: ft.Page):
                                     expand=True,
                                     spacing=10,
                                     controls=[
-                                        ft.Icon(ft.Icons.MUSIC_NOTE_ROUNDED, color=ft.Colors.GREEN_400, size=20),
+                                        ft.Icon(ft.Icons.MUSIC_NOTE_ROUNDED, color="#81C8A0", size=20),
                                         ft.Text(rec_tit, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
                                     ],
                                 ),
@@ -7531,7 +7555,7 @@ def main(page: ft.Page):
         f"Duración de transición: {segundos_transicion}s",
         size=13,
         weight=ft.FontWeight.BOLD,
-        color="#1DB954",
+        color="#81C8A0",
     )
 
     def on_toggle_transicion_global(e):
@@ -7542,7 +7566,7 @@ def main(page: ft.Page):
             if transicion_activa
             else "Transición desconectada"
         )
-        lbl_estado_transicion.color = ft.Colors.GREEN_400 if transicion_activa else ft.Colors.GREY_400
+        lbl_estado_transicion.color = "#81C8A0" if transicion_activa else ft.Colors.GREY_400
         page.run_task(prefs.set, "transicion_activa", transicion_activa)
         page.update()
 
@@ -7555,7 +7579,7 @@ def main(page: ft.Page):
 
     switch_transicion = ft.Switch(
         value=False,
-        active_color=ft.Colors.GREEN_400,
+        active_color="#81C8A0",
         on_change=on_toggle_transicion_global,
     )
 
@@ -7564,7 +7588,7 @@ def main(page: ft.Page):
         max=20,
         divisions=18,
         value=8,
-        active_color="#1DB954",
+        active_color="#81C8A0",
         on_change=on_cambiar_segundos_transicion,
     )
 
@@ -7594,7 +7618,7 @@ def main(page: ft.Page):
                                     ft.Row(
                                         spacing=8,
                                         controls=[
-                                            ft.Icon(ft.Icons.TUNE_ROUNDED, color="#1DB954", size=22),
+                                            ft.Icon(ft.Icons.TUNE_ROUNDED, color="#81C8A0", size=22),
                                             ft.Text("Transición entre canciones", size=15, weight=ft.FontWeight.BOLD),
                                         ],
                                     ),
@@ -7631,7 +7655,7 @@ def main(page: ft.Page):
         border_radius=20,
         bgcolor=ft.Colors.GREY_800,
         alignment=ft.Alignment.CENTER,
-        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=110, color="#1DB954"),
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=110, color="#81C8A0"),
     )
 
     lbl_titulo_coche = ft.Text(
@@ -7648,7 +7672,7 @@ def main(page: ft.Page):
         min=0,
         max=100,
         value=0,
-        active_color="#1DB954",
+        active_color="#81C8A0",
         inactive_color=ft.Colors.GREY_700,
         on_change_start=on_slider_start,
         on_change_end=lambda e: page.run_task(on_slider_end, e),
@@ -7657,7 +7681,7 @@ def main(page: ft.Page):
     btn_play_pause_coche = ft.IconButton(
         icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
         icon_size=88,
-        icon_color="#1DB954",
+        icon_color="#81C8A0",
         on_click=lambda e: page.run_task(toggle_play_pause, e),
     )
 
@@ -7688,7 +7712,7 @@ def main(page: ft.Page):
             icono_caratula_coche.content = ft.Icon(
                 ft.Icons.RADIO_ROUNDED if lbl_tiempo.value == "EN DIRECTO" else ft.Icons.ALBUM_ROUNDED,
                 size=110,
-                color=ft.Colors.RED_400 if lbl_tiempo.value == "EN DIRECTO" else "#1DB954",
+                color=ft.Colors.RED_400 if lbl_tiempo.value == "EN DIRECTO" else "#81C8A0",
             )
 
 
@@ -7814,7 +7838,7 @@ def main(page: ft.Page):
                                 ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
                                 ft.Tab(
                                     label="Coche",
-                                    icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color="#1DB954"),
+                                    icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color="#81C8A0"),
                                 ),
                                 ft.Tab(
                                     label="Opciones",
@@ -7874,7 +7898,7 @@ def main(page: ft.Page):
                 prev_txt.size = 13
             curr_item = lista_lyrics_ui.controls[nuevo_idx]
             curr_txt = curr_item.content if isinstance(curr_item, ft.Container) else curr_item
-            curr_txt.color = "#1DB954"
+            curr_txt.color = "#81C8A0"
             curr_txt.weight = ft.FontWeight.BOLD
             curr_txt.size = 15
             indice_linea_lrc = nuevo_idx
@@ -8017,7 +8041,7 @@ def main(page: ft.Page):
         panel_lyrics_abierto = not panel_lyrics_abierto
         panel_lyrics.visible = panel_lyrics_abierto
         btn_ver_lyrics.icon = ft.Icons.LYRICS if panel_lyrics_abierto else ft.Icons.LYRICS_OUTLINED
-        btn_ver_lyrics.icon_color = "#1DB954" if panel_lyrics_abierto else None
+        btn_ver_lyrics.icon_color = "#81C8A0" if panel_lyrics_abierto else None
         if panel_lyrics_abierto:
             cargar_lyrics_cancion_actual()
             if lbl_tiempo.value == "EN DIRECTO":
@@ -8174,7 +8198,7 @@ def main(page: ft.Page):
                             ft.Container(
                                 bgcolor=ft.Colors.BLACK_54,
                                 alignment=ft.Alignment.CENTER,
-                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=22, color="#1DB954"),
+                                content=ft.Icon(ft.Icons.GRAPHIC_EQ, size=22, color="#81C8A0"),
                             ),
                         ]
                     ) if es_actual else img,
@@ -8184,7 +8208,7 @@ def main(page: ft.Page):
                     width=44,
                     height=44,
                     border_radius=6,
-                    bgcolor="#1DB954" if es_actual else ft.Colors.GREY_800,
+                    bgcolor="#81C8A0" if es_actual else ft.Colors.GREY_800,
                     alignment=ft.Alignment.CENTER,
                     content=ft.Icon(
                         ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
@@ -8195,8 +8219,8 @@ def main(page: ft.Page):
 
             fila_cancion = ft.Container(
                 key=f"song_{i}",
-                bgcolor=ft.Colors.with_opacity(0.22, "#1DB954") if es_actual else ft.Colors.TRANSPARENT,
-                border=ft.Border.all(1.5, "#1DB954") if es_actual else None,
+                bgcolor=ft.Colors.with_opacity(0.22, "#81C8A0") if es_actual else ft.Colors.TRANSPARENT,
+                border=ft.Border.all(1.5, "#81C8A0") if es_actual else None,
                 border_radius=8,
                 padding=ft.Padding.symmetric(horizontal=6, vertical=2),
                 # ... resto de tu ListTile igual ...
@@ -8209,11 +8233,11 @@ def main(page: ft.Page):
                         os.path.splitext(archivo)[0],
                         size=13 if es_actual else 12,
                         weight=ft.FontWeight.BOLD if es_actual else None,
-                        color="#1DB954" if es_actual else ft.Colors.WHITE,
+                        color="#81C8A0" if es_actual else ft.Colors.WHITE,
                         max_lines=1,
                         overflow=ft.TextOverflow.ELLIPSIS,
                     ),
-                    subtitle=ft.Text("▶ Reproduciendo ahora", size=10, color="#1DB954") if es_actual else None,
+                    subtitle=ft.Text("▶ Reproduciendo ahora", size=10, color="#81C8A0") if es_actual else None,
                     trailing=ft.Row(tight=True, spacing=0, controls=[
                         ft.Text(dur_str, size=11, color=ft.Colors.GREY_400),
                         ft.PopupMenuButton(items=[
@@ -8261,13 +8285,13 @@ def main(page: ft.Page):
                         leading=ft.Icon(
                             ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
                             size=16,
-                            color="#1DB954" if es_actual else ft.Colors.GREY_500,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_500,
                         ),
                         title=ft.Text(
                             f"{i + 1}. {titulo}",
                             size=12,
                             weight=ft.FontWeight.BOLD if es_actual else None,
-                            color="#1DB954" if es_actual else ft.Colors.GREY_200,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_200,
                             max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
@@ -8288,20 +8312,20 @@ def main(page: ft.Page):
                         leading=ft.Icon(
                             ft.Icons.GRAPHIC_EQ if es_actual else ft.Icons.MUSIC_NOTE,
                             size=16,
-                            color="#1DB954" if es_actual else ft.Colors.GREY_500,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_500,
                         ),
                         title=ft.Text(
                             f"{i + 1}. {titulo}",
                             size=12,
                             weight=ft.FontWeight.BOLD if es_actual else None,
-                            color="#1DB954" if es_actual else ft.Colors.GREY_200,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_200,
                             max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
                         trailing=ft.Text(
                             dur_cola,
                             size=11,
-                            color="#1DB954" if es_actual else ft.Colors.GREY_400,
+                            color="#81C8A0" if es_actual else ft.Colors.GREY_400,
                         ) if dur_cola else None,
                         on_click=lambda _, idx=i: page.run_task(reproducir_indice, idx),
                     )
@@ -8316,7 +8340,7 @@ def main(page: ft.Page):
         nonlocal panel_cola_abierto, panel_lyrics_abierto
         panel_cola_abierto = not panel_cola_abierto
         panel_cola.visible = panel_cola_abierto
-        btn_ver_cola.icon_color = "#1DB954" if panel_cola_abierto else None
+        btn_ver_cola.icon_color = "#81C8A0" if panel_cola_abierto else None
 
         # Cerrar lyrics si se abre la cola para que no ocupen demasiado alto
         if panel_cola_abierto and panel_lyrics_abierto:
@@ -8364,7 +8388,7 @@ def main(page: ft.Page):
         border_radius=12,
         bgcolor=ft.Colors.GREY_800,
         alignment=ft.Alignment.CENTER,
-        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=64, color="#1DB954"),
+        content=ft.Icon(ft.Icons.ALBUM_ROUNDED, size=64, color="#81C8A0"),
     )
 
     lbl_titulo_expandido = ft.Text(
@@ -8383,7 +8407,7 @@ def main(page: ft.Page):
         "PITCH: 0.0%",
         size=12,
         weight=ft.FontWeight.BOLD,
-        color="#1DB954",
+        color="#81C8A0",
     )
 
     async def _aplicar_pitch_al_motor():
@@ -8419,7 +8443,7 @@ def main(page: ft.Page):
         pitch_porcentaje = val
         signo = "+" if val > 0 else ""
         lbl_pitch_valor.value = f"PITCH: {signo}{val:.1f}%"
-        lbl_pitch_valor.color = "#1DB954" if val == 0.0 else ft.Colors.CYAN_300
+        lbl_pitch_valor.color = "#81C8A0" if val == 0.0 else ft.Colors.CYAN_300
         page.run_task(_aplicar_pitch_al_motor)
         page.update()
 
@@ -8428,7 +8452,7 @@ def main(page: ft.Page):
         pitch_porcentaje = 0.0
         slider_pitch.value = 0.0
         lbl_pitch_valor.value = "PITCH: 0.0%"
-        lbl_pitch_valor.color = "#1DB954"
+        lbl_pitch_valor.color = "#81C8A0"
         page.run_task(_aplicar_pitch_al_motor)
         page.update()
 
@@ -8586,7 +8610,7 @@ def main(page: ft.Page):
         controls=[
             ft.Container(
                 content=ft.Row([
-                    ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color="#1DB954"),
+                    ft.Icon(ft.Icons.ALBUM_ROUNDED, size=16, color="#81C8A0"),
                     ft.Container(content=lbl_cancion_actual, expand=True),
                 ], spacing=6),
                 expand=True,
@@ -8686,8 +8710,6 @@ def main(page: ft.Page):
     )
 
 
-    _sensor_bt_audio = None
-
     async def _pausar_por_desconexion_auriculares():
         nonlocal esta_reproduciendo, pausado_por_usuario
         if not esta_reproduciendo:
@@ -8707,73 +8729,29 @@ def main(page: ft.Page):
             page.update()
         await actualizar_notificacion_bloqueo()
 
-    def _crear_wav_silencio_sensor():
-        """Genera un WAV silencioso de 1 segundo para que audioplayers escuche ACTION_AUDIO_BECOMING_NOISY."""
-        import wave
-        ruta_wav = os.path.join(raiz_assets, ".bt_sensor_silence.wav")
-        if not os.path.isfile(ruta_wav):
-            with wave.open(ruta_wav, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(8000)
-                wf.writeframes(b"\x00\x00" * 8000)
-        return ruta_wav
-
-    async def _on_sensor_bt_state(e: fta.AudioStateChangeEvent):
-        # audioplayers en Android registra BroadcastReceiver(ACTION_AUDIO_BECOMING_NOISY).
-        # Cuando guardas los Redmi en la caja, Android lanza BECOMING_NOISY y este sensor pasa a PAUSED.
-        # Cuando bloqueas la pantalla del Poco F7 Ultra, NO se dispara.
-        if e.state == fta.AudioState.PAUSED and esta_reproduciendo and not pausado_por_usuario and not cambiando_pista:
-            await _pausar_por_desconexion_auriculares()
-
     async def _vigilar_desconexion_bluetooth():
-        """Mantiene activo el receptor nativo ACTION_AUDIO_BECOMING_NOISY de Android mientras suena música."""
-        nonlocal _sensor_bt_audio
-        if not es_android or not video_player:
-            return
+        """Pausa si desaparecen los auriculares (Bluetooth o cable) o entra una llamada."""
         try:
-            ruta_silencio = await asyncio.to_thread(_crear_wav_silencio_sensor)
+            from jnius import autoclass, cast
+            actividad = autoclass(os.getenv("MAIN_ACTIVITY_HOST_CLASS_NAME")).mActivity
+            gestor = cast("android.media.AudioManager", actividad.getSystemService("audio"))
+        except Exception as ex:
+            _aviso(f"Sin detección de auriculares: {str(ex)[:60]}")
+            return
+        # cable (3, 4), Bluetooth A2DP (8), USB (22), Bluetooth LE (26, 27)
+        tipos = {3, 4, 8, 22, 26, 27}
+        anteriores = set()
+        en_llamada_antes = False
+        while True:
             try:
-                ctx_sensor = fta.AudioContext(
-                    focus=fta.AudioFocus.GAIN,
-                    respect_silence=False,
-                    stay_awake=True,
-                )
-            except TypeError:
-                ctx_sensor = fta.AudioContext(
-                    focus=fta.AudioFocus.GAIN,
-                    respect_silence=False,
-                )
-
-
-            _sensor_bt_audio = fta.Audio(
-                src=ruta_silencio,
-                autoplay=False,
-                volume=0.0,
-                release_mode=fta.ReleaseMode.LOOP,
-                context=ctx_sensor,
-                on_state_change=_on_sensor_bt_state,
-            )
-            page.services.append(_sensor_bt_audio) if hasattr(page, "services") else page.overlay.append(_sensor_bt_audio)
-            page.update()
-
-            estaba_activo = False
-            while True:
-                await asyncio.sleep(0.5)
-                debe_estar_activo = bool(esta_reproduciendo and not pausado_por_usuario)
-                if debe_estar_activo and not estaba_activo:
-                    try:
-                        await _sensor_bt_audio.play()
-                    except Exception:
-                        pass
-                elif not debe_estar_activo and estaba_activo:
-                    try:
-                        await _sensor_bt_audio.pause()
-                    except Exception:
-                        pass
-                estaba_activo = debe_estar_activo
-        except Exception:
-            pass
+                actuales = {d.getId() for d in gestor.getDevices(2) if d.getType() in tipos}
+                en_llamada = gestor.getMode() in (1, 2)
+                if (anteriores - actuales) or (en_llamada and not en_llamada_antes):
+                    await _pausar_por_desconexion_auriculares()
+                anteriores, en_llamada_antes = actuales, en_llamada
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
 
 
 
@@ -8838,7 +8816,7 @@ def main(page: ft.Page):
                 if transicion_activa
                 else "Transición desconectada"
             )
-            lbl_estado_transicion.color = ft.Colors.GREEN_400 if transicion_activa else ft.Colors.GREY_400
+            lbl_estado_transicion.color = "#81C8A0" if transicion_activa else ft.Colors.GREY_400
 
         seg_guardados = await prefs.get("segundos_transicion")
         if seg_guardados:
