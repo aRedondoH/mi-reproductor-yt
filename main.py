@@ -58,9 +58,11 @@ from concurrent.futures import ThreadPoolExecutor
 MAX_HILOS_DESCARGA = max(1, min(3, os.cpu_count() or 2))
 MAX_DESCARGAS_FRAGMENTOS = 3
 
+HILOS_PREFERIDOS = [MAX_HILOS_DESCARGA]
+
 def limitar_hilos_descarga(valor=None):
     try:
-        solicitado = int(valor or MAX_HILOS_DESCARGA)
+        solicitado = int(valor or HILOS_PREFERIDOS[0])
     except (TypeError, ValueError):
         solicitado = MAX_HILOS_DESCARGA
     return max(1, min(MAX_HILOS_DESCARGA, solicitado))
@@ -480,6 +482,7 @@ def main(page: ft.Page):
 
     
     async def on_duration_changed(e: fta.AudioDurationChangeEvent):
+        _aplicar_ganancia(ganancia_fade)
         if e.control is not audio_player:
             return
         dur_ms = e.duration.in_milliseconds if hasattr(e.duration, "in_milliseconds") else int(e.duration or 0)
@@ -499,16 +502,29 @@ def main(page: ft.Page):
     ganancia_fade = 1.0          # amplitud 0..1 (fundidos y temporizador)
     cambio_por_fundido = False   # True mientras el fundido cambia de pista
 
+    ajustes = {"volumen": 1.0, "pausa_auriculares": True, "precarga": True,
+               "coche_inicio": False, "hilos": MAX_HILOS_DESCARGA}
+
+    def _ruta_ajustes():
+        return os.path.join(os.path.dirname(ruta_ultima), "ajustes_ar.json")
+
+    def _guardar_ajustes():
+        try:
+            with open(_ruta_ajustes(), "w", encoding="utf-8") as fh:
+                json.dump(ajustes, fh)
+        except Exception:
+            pass
+
     def _aplicar_ganancia(amp):
         nonlocal ganancia_fade
         ganancia_fade = max(0.0, min(1.0, float(amp)))
         try:
             if video_player:
                 # El volumen de mpv es cúbico: se compensa con la raíz cúbica
-                video_player.volume = round(100.0 * ganancia_fade ** (1.0 / 3.0), 1)
+                video_player.volume = round(100.0 * (ganancia_fade * ajustes["volumen"]) ** (1.0 / 3.0), 1)
                 video_player.update()
             elif audio_player:
-                audio_player.volume = round(ganancia_fade, 3)
+                audio_player.volume = round(ganancia_fade * ajustes["volumen"], 3)
                 audio_player.update()
         except Exception:
             pass
@@ -2116,7 +2132,7 @@ def main(page: ft.Page):
                 if origen:
                     try:
                         audio_reserva.src = origen
-                        audio_reserva.volume = 1.0
+                        audio_reserva.volume = ajustes["volumen"]
                         audio_reserva.playback_rate = factor
                         audio_reserva.update()
                         await audio_reserva.play()
@@ -2180,7 +2196,7 @@ def main(page: ft.Page):
                     sube, baja = min(1.0, x / 0.6), max(0.0, (x - 0.4) / 0.6)
                 _aplicar_ganancia(math.sin(sube * math.pi / 2))
                 if cola:
-                    cola.volume = round(math.cos(baja * math.pi / 2), 3)
+                    cola.volume = round(math.cos(baja * math.pi / 2) * ajustes["volumen"], 3)
                     cola.update()
                 if x >= 1.0:
                     break
@@ -2189,7 +2205,7 @@ def main(page: ft.Page):
             if cola:
                 try:
                     await cola.pause()
-                    cola.volume = 1.0
+                    cola.volume = ajustes["volumen"]
                     cola.update()
                 except Exception:
                     pass
@@ -2300,6 +2316,7 @@ def main(page: ft.Page):
                     pass
 
     async def on_video_duration_change(e):
+        _aplicar_ganancia(ganancia_fade)
         dur_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         if dur_ms > 1000:
             slider_progreso.max = dur_ms
@@ -3229,6 +3246,8 @@ def main(page: ft.Page):
     semaforo_precarga = asyncio.Semaphore(1)
 
     async def precargar_siguiente_yt(token_esperado=None):
+        if not ajustes["precarga"]:
+            return
         if token_esperado is None:
             token_esperado = token_cola_stream
         if not videos_yt_actuales or len(videos_yt_actuales) <= 1 or modo_aleatorio:
@@ -3495,6 +3514,63 @@ def main(page: ft.Page):
         page.window.on_event = _on_window_event
 
 
+    def _extraer_yt(consulta, limite):
+        opciones = {"extract_flat": "in_playlist", "quiet": True, "no_warnings": True,
+                    "ignoreerrors": True, "socket_timeout": 10, "playlistend": limite}
+        with yt_dlp.YoutubeDL(opciones) as ydl:
+            res = ydl.extract_info(consulta, download=False)
+        return [x for x in ((res or {}).get("entries") or []) if x]
+
+    def _url_de_entrada(x, base):
+        u = x.get("url") or ""
+        return u if u.startswith("http") else "https://www.youtube.com/" + base + (x.get("id") or "")
+
+    def _cola_de_playlist(url):
+        return [(_url_de_entrada(x, "watch?v="), x.get("title") or "Sin título")
+                for x in _extraer_yt(url, 100)
+                if x.get("id") and x.get("title") not in ("[Private video]", "[Deleted video]")]
+
+    def _buscar_cola(consulta, modo):
+        if modo == "lista":
+            url = ("https://www.youtube.com/results?search_query="
+                   + urllib.parse.quote(consulta) + "&sp=EgIQAw%3D%3D")
+            for x in _extraer_yt(url, 3):
+                cola = _cola_de_playlist(_url_de_entrada(x, "playlist?list="))
+                if len(cola) >= 8:
+                    return cola
+        minimo, maximo = (1200, 36000) if modo == "sets" else (90, 600)
+        return [(_url_de_entrada(x, "watch?v="), x.get("title") or consulta)
+                for x in _extraer_yt(f"ytsearch30:{consulta}", 30)
+                if minimo <= (x.get("duration") or 0) <= maximo]
+
+    async def _lanzar_cola(obtener, nombre, descargar=False):
+        nonlocal videos_yt_actuales, indice_video_yt, token_reproduccion
+        if not descargar:
+            token_reproduccion += 1
+        mi_token = token_reproduccion
+        lbl_cancion_actual.value = f"Abriendo {nombre}..."
+        barra_carga_stream.visible = True
+        page.update()
+        try:
+            cola = await asyncio.to_thread(obtener)
+        except Exception:
+            cola = []
+        if not descargar and mi_token != token_reproduccion:
+            return
+        if descargar or not cola:
+            barra_carga_stream.visible = False
+            lbl_cancion_actual.value = f"Descargando {nombre}" if cola else f"No se pudo abrir {nombre}"
+            page.update()
+            if cola:
+                descargar_cola_canciones(cola, nombre)
+            return
+        videos_yt_actuales = cola
+        indice_video_yt = 0
+        await reproducir_video_youtube(cola[0][0], cola[0][1], idx_lista=0)
+
+    async def reproducir_playlist_yt(url, nombre):
+        await _lanzar_cola(lambda: _cola_de_playlist(url), nombre)
+
     def buscar_youtube_click(e=None):
         query = busqueda_input.value.strip()
         if not query:
@@ -3597,7 +3673,7 @@ def main(page: ft.Page):
                             leading=portada,
                             title=ft.Text(titulo, size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                             subtitle=ft.Text(subtitulo, size=11, color="#81C8A0"),
-                            on_click=lambda _, u=v_url: iniciar_descarga_desde_busqueda(u, limitar_hilos_descarga()),
+                            on_click=lambda _, u=v_url, t=titulo: page.run_task(reproducir_playlist_yt, u, t),
                             trailing=ft.IconButton(
                                 icon=ft.Icons.DOWNLOAD,
                                 tooltip="Descargar todas las canciones",
@@ -7355,6 +7431,17 @@ def main(page: ft.Page):
             ("Tech House", "Fisher, John Summit, Dom Dolla, Mau P", ft.Colors.ORANGE_400, ["#EA580C", "#7C2D12", "#090D16"], ft.Icons.SPEAKER_ROUNDED, ["Fisher", "John Summit", "Dom Dolla", "Mau P"]),
             ("Hard Techno", "Charlotte de Witte, Amelie Lens, I Hate Models, Nico Moreno", ft.Colors.RED_500, ["#DC2626", "#450A0A", "#090D16"], ft.Icons.BOLT_ROUNDED, ["Charlotte de Witte", "Amelie Lens", "I Hate Models", "Nico Moreno"]),
         ]
+        generos_electronicos += [
+            ("Trance", "Armin, Above & Beyond, Ferry Corsten", ft.Colors.BLUE_400, ["#2563EB", "#172554", "#090D16"], ft.Icons.FLARE_ROUNDED, ["Armin van Buuren", "Above & Beyond", "Ferry Corsten"]),
+            ("Drum & Bass", "Sub Focus, Chase & Status, Hedex", ft.Colors.AMBER_400, ["#D97706", "#451A03", "#090D16"], ft.Icons.FLASH_ON_ROUNDED, ["Sub Focus", "Chase & Status", "Hedex"]),
+            ("Minimal", "Boris Brejcha, Ricardo Villalobos", ft.Colors.PURPLE_300, ["#7E22CE", "#2E1065", "#090D16"], ft.Icons.BLUR_ON_ROUNDED, ["Boris Brejcha", "Ricardo Villalobos"]),
+        ]
+        gustos = {a.lower() for a in artistas_top}
+        orden_hora = (["Hard Techno", "Melodic Techno", "Tech House"] if hora_actual >= 21 or hora_actual < 6
+                      else ["Deep House", "Organic House", "Afro House"])
+        generos_electronicos.sort(key=lambda g: (
+            -len(gustos & {a.lower() for a in g[5]}),
+            orden_hora.index(g[0]) if g[0] in orden_hora else len(orden_hora)))
         listas_para_precargar[:] = [g[5] for g in generos_electronicos] + [
             mood_artistas,
             ["Afro House", "Melodic Techno", "Keinemusik"],
@@ -7387,6 +7474,76 @@ def main(page: ft.Page):
         )
             
             
+
+        def _fila_listas(titulo_fila, subtitulo_fila, datos):
+            tarjetas = [
+                _crear_tarjeta_cuadrada_spotify(
+                    nom, desc, color, icono,
+                    lambda _, q=q, n=nom, m=modo: page.run_task(_lanzar_cola, lambda: _buscar_cola(q, m), n),
+                    lambda _, q=q, n=nom, m=modo: page.run_task(_lanzar_cola, lambda: _buscar_cola(q, m), n, True),
+                    etiqueta_badge=nom.upper(),
+                )
+                for nom, desc, q, modo, color, icono in datos
+            ]
+            return ft.Column(spacing=6, controls=[
+                ft.Text(titulo_fila, size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                ft.Text(subtitulo_fila, size=12, color=ft.Colors.GREY_400),
+                ft.Row(scroll=ft.ScrollMode.AUTO, spacing=12, controls=tarjetas),
+            ])
+
+        anio = time.strftime('%Y')
+        lista_sugerencias_ui.controls.append(_fila_listas("Sesiones y festivales", "Sets largos en directo", [
+            ("Boiler Room", "Sesiones de club", f"Boiler Room dj set {anio}", "sets", ft.Colors.RED_500, ft.Icons.SPEAKER_ROUNDED),
+            ("Cercle", "Directos en lugares únicos", "Cercle live set", "sets", ft.Colors.TEAL_400, ft.Icons.LANDSCAPE_ROUNDED),
+            ("Tomorrowland", "Mainstage y más", f"Tomorrowland {anio} full set", "sets", ft.Colors.PURPLE_500, ft.Icons.FESTIVAL_ROUNDED),
+            ("HÖR Berlin", "Underground berlinés", "HOR Berlin dj set", "sets", ft.Colors.BLUE_GREY_400, ft.Icons.RADIO_ROUNDED),
+            ("Ibiza", "Del atardecer al cierre", f"Ibiza live dj set {anio}", "sets", ft.Colors.ORANGE_400, ft.Icons.WB_TWILIGHT_ROUNDED),
+        ]))
+
+        tarjetas_top = [
+            _crear_tarjeta_cuadrada_spotify(
+                "Top 50: España",
+                "Las canciones más escuchadas hoy en España",
+                "#81C8A0",
+                ft.Icons.TRENDING_UP_ROUNDED,
+                lambda _: page.run_task(reproducir_top_spotify),
+                lambda _: page.run_task(descargar_top_spotify),
+                etiqueta_badge="TOP 50",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Éxitos Electrónica",
+                "Techno, Afro House y Deep House",
+                ft.Colors.BLUE_400,
+                ft.Icons.GRAPHIC_EQ_ROUNDED,
+                lambda _: page.run_task(reproducir_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
+                lambda _: page.run_task(descargar_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
+                etiqueta_badge="CLUB MIX",
+            ),
+            _crear_tarjeta_cuadrada_spotify(
+                "Éxitos Latinos",
+                "Reggaetón y pop urbano del momento",
+                ft.Colors.ORANGE_400,
+                ft.Icons.WHATSHOT_ROUNDED,
+                lambda _: page.run_task(reproducir_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
+                lambda _: page.run_task(descargar_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
+                etiqueta_badge="LATINO",
+            ),
+        ]
+        fila_top = _fila_listas("Listas destacadas", "Lo que está sonando", [
+            ("Top Global", "Los éxitos del mundo", f"Top 50 Global {anio}", "lista", ft.Colors.BLUE_500, ft.Icons.PUBLIC_ROUNDED),
+            ("Virales", "Lo que se comparte", f"canciones virales {anio}", "lista", ft.Colors.PINK_500, ft.Icons.WHATSHOT_ROUNDED),
+            ("Novedades", "Estrenos recientes", f"new music friday {anio}", "lista", ft.Colors.CYAN_600, ft.Icons.NEW_RELEASES_ROUNDED),
+            ("Top Dance", "Electrónica del momento", f"top electronic dance hits {anio}", "lista", ft.Colors.DEEP_PURPLE_400, ft.Icons.EQUALIZER_ROUNDED),
+        ])
+        fila_top.controls[-1].controls[:0] = tarjetas_top
+        lista_sugerencias_ui.controls.append(fila_top)
+        lista_sugerencias_ui.controls.append(_fila_listas("Para cada momento", "Elige según lo que estés haciendo", [
+            ("Entreno", "Energía alta", "workout music playlist", "lista", ft.Colors.RED_600, ft.Icons.FITNESS_CENTER_ROUNDED),
+            ("Al volante", "Para la carretera", "driving music playlist", "lista", ft.Colors.ORANGE_600, ft.Icons.DIRECTIONS_CAR_ROUNDED),
+            ("Concentración", "Sin distracciones", "deep focus electronic playlist", "lista", ft.Colors.INDIGO_400, ft.Icons.PSYCHOLOGY_ROUNDED),
+            ("Fiesta", "Para subir el ambiente", f"party hits playlist {anio}", "lista", ft.Colors.PURPLE_500, ft.Icons.CELEBRATION_ROUNDED),
+            ("Relax", "Bajar revoluciones", "chillout lounge playlist", "lista", ft.Colors.TEAL_500, ft.Icons.SPA_ROUNDED),
+        ]))
 
         tarjetas_descubrimiento = [
             _crear_tarjeta_cuadrada_spotify(
@@ -7424,33 +7581,6 @@ def main(page: ft.Page):
                 abrir_selector_artista_favorito,
                 abrir_selector_artista_favorito,
                 etiqueta_badge="FAMOSOS",
-            ),
-            _crear_tarjeta_cuadrada_spotify(
-                "Top 50: España",
-                "Las canciones más escuchadas hoy en España",
-                "#81C8A0",
-                ft.Icons.TRENDING_UP_ROUNDED,
-                lambda _: page.run_task(reproducir_top_spotify),
-                lambda _: page.run_task(descargar_top_spotify),
-                etiqueta_badge="TOP 50",
-            ),
-            _crear_tarjeta_cuadrada_spotify(
-                "Éxitos Electrónica",
-                "Techno, Afro House y Deep House",
-                ft.Colors.BLUE_400,
-                ft.Icons.GRAPHIC_EQ_ROUNDED,
-                lambda _: page.run_task(reproducir_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
-                lambda _: page.run_task(descargar_mix_sugerido, ["Afro House", "Melodic Techno", "Keinemusik"], "Éxitos Electrónica"),
-                etiqueta_badge="CLUB MIX",
-            ),
-            _crear_tarjeta_cuadrada_spotify(
-                "Éxitos Latinos",
-                "Reggaetón y pop urbano del momento",
-                ft.Colors.ORANGE_400,
-                ft.Icons.WHATSHOT_ROUNDED,
-                lambda _: page.run_task(reproducir_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
-                lambda _: page.run_task(descargar_mix_sugerido, ["Bad Bunny", "Feid", "Quevedo", "Karol G"], "Éxitos Latinos"),
-                etiqueta_badge="LATINO",
             ),
         ]
 
@@ -7491,7 +7621,7 @@ def main(page: ft.Page):
             ft.Column(
                 spacing=10,
                 controls=[
-                    ft.Text("Listas destacadas", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                    ft.Text("Tus imprescindibles", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
                     ft.Row(
                         scroll=ft.ScrollMode.AUTO,
                         spacing=12,
@@ -7625,11 +7755,90 @@ def main(page: ft.Page):
         color=ft.Colors.GREY_400,
     )
 
+    def _cambiar_ajuste(clave, valor):
+        ajustes[clave] = valor
+        _guardar_ajustes()
+
+    def _fila_switch(titulo, detalle, clave):
+        sw = ft.Switch(value=ajustes[clave], active_color="#81C8A0",
+                       on_change=lambda e: _cambiar_ajuste(clave, e.control.value))
+        return sw, ft.Row(controls=[
+            ft.Column(expand=True, spacing=2, controls=[
+                ft.Text(titulo, size=14), ft.Text(detalle, size=11, color=ft.Colors.GREY_400)]),
+            sw])
+
+    sw_auriculares, fila_auriculares = _fila_switch("Pausar al quitar los auriculares", "Evita que suene por el altavoz", "pausa_auriculares")
+    sw_precarga, fila_precarga = _fila_switch("Precargar la siguiente canción", "Desactívalo para gastar menos datos", "precarga")
+    sw_coche, fila_coche = _fila_switch("Abrir en modo coche", "Se aplica al iniciar la app", "coche_inicio")
+
+    txt_hilos = ft.Text(f"Descargas simultáneas: {ajustes['hilos']}")
+    txt_cache = ft.Text("Borrar caché temporal")
+    txt_borrar = ft.Text("Borrar historial")
+
+    def _ciclar_hilos(e):
+        ajustes["hilos"] = ajustes["hilos"] % MAX_HILOS_DESCARGA + 1
+        HILOS_PREFERIDOS[0] = ajustes["hilos"]
+        txt_hilos.value = f"Descargas simultáneas: {ajustes['hilos']}"
+        _guardar_ajustes()
+        page.update()
+
+    def _borrar_cache(e):
+        if esta_reproduciendo:
+            txt_cache.value = "Pausa la música para borrar la caché"
+        else:
+            limpiar_temporales_stream()
+            txt_cache.value = "Caché borrada"
+        page.update()
+
+    def _borrar_historial(e):
+        if txt_borrar.value.startswith("Pulsa"):
+            limpiar_historial()
+            txt_borrar.value = "Historial borrado"
+        else:
+            txt_borrar.value = "Pulsa otra vez para confirmar"
+        page.update()
+
+    def _cargar_ajustes():
+        try:
+            with open(_ruta_ajustes(), encoding="utf-8") as fh:
+                ajustes.update(json.load(fh))
+        except Exception:
+            pass
+        HILOS_PREFERIDOS[0] = ajustes["hilos"]
+        txt_hilos.value = f"Descargas simultáneas: {ajustes['hilos']}"
+        sw_auriculares.value = ajustes["pausa_auriculares"]
+        sw_precarga.value = ajustes["precarga"]
+        sw_coche.value = ajustes["coche_inicio"]
+        fijar_volumen(ajustes["volumen"], guardar=False)
+        if ajustes["coche_inicio"]:
+            tabs.selected_index = 7
+            barra_reproductor.visible = False
+            actualizar_vista_coche()
+        page.update()
+
+    def _tarjeta_ajustes(titulo, controles):
+        return ft.Container(
+            padding=16, bgcolor=ft.Colors.GREY_900, border_radius=14,
+            content=ft.Column(spacing=12, controls=[
+                ft.Text(titulo, size=15, weight=ft.FontWeight.BOLD), *controles]))
+
+    tarjetas_ajustes = [
+        _tarjeta_ajustes("Reproducción y coche", [fila_auriculares, fila_precarga, fila_coche]),
+        _tarjeta_ajustes("Descargas y almacenamiento", [
+            ft.OutlinedButton(content=txt_hilos, on_click=_ciclar_hilos),
+            ft.OutlinedButton("Carpeta de música", icon=ft.Icons.FOLDER_OPEN,
+                              on_click=lambda _: page.run_task(abrir_selector_carpeta)),
+            ft.OutlinedButton(content=txt_cache, on_click=_borrar_cache),
+        ]),
+        _tarjeta_ajustes("Privacidad", [ft.OutlinedButton(content=txt_borrar, on_click=_borrar_historial)]),
+    ]
+
     vista_opciones = ft.Container(
         padding=ft.Padding.symmetric(horizontal=16, vertical=14),
         expand=True,
         content=ft.Column(
             spacing=14,
+            scroll=ft.ScrollMode.AUTO,
             controls=[
                 ft.Container(
                     padding=16,
@@ -7659,6 +7868,7 @@ def main(page: ft.Page):
                         ],
                     ),
                 ),
+                *tarjetas_ajustes,
             ],
         ),
     )
@@ -7743,11 +7953,44 @@ def main(page: ft.Page):
             )
 
 
+    lbl_volumen = ft.Text("100%", size=14, weight=ft.FontWeight.BOLD)
+    segmentos_volumen = []
+
+    def fijar_volumen(valor, guardar=True):
+        ajustes["volumen"] = round(max(0.0, min(1.0, valor)), 1)
+        for i, seg in enumerate(segmentos_volumen):
+            nivel = 10 - i
+            seg.bgcolor = "#81C8A0" if nivel <= round(ajustes["volumen"] * 10) else ft.Colors.GREY_800
+        lbl_volumen.value = f"{int(ajustes['volumen'] * 100)}%"
+        _aplicar_ganancia(ganancia_fade)
+        if guardar:
+            _guardar_ajustes()
+            page.update()
+
+    for i in range(10):
+        segmentos_volumen.append(ft.Container(
+            width=46, height=26, border_radius=6, bgcolor="#81C8A0", ink=True,
+            on_click=lambda _, n=10 - i: fijar_volumen(n / 10),
+        ))
+
+    barra_volumen_coche = ft.Column(
+        width=56, spacing=4, alignment=ft.MainAxisAlignment.CENTER,
+        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+        controls=[
+            ft.IconButton(icon=ft.Icons.VOLUME_UP_ROUNDED, icon_size=32,
+                          on_click=lambda _: fijar_volumen(ajustes["volumen"] + 0.1)),
+            *segmentos_volumen,
+            ft.IconButton(icon=ft.Icons.VOLUME_DOWN_ROUNDED, icon_size=32,
+                          on_click=lambda _: fijar_volumen(ajustes["volumen"] - 0.1)),
+            lbl_volumen,
+        ],
+    )
+
     vista_coche = ft.Container(
         padding=ft.Padding.symmetric(horizontal=20, vertical=12),
         expand=True,
         bgcolor=ft.Colors.BLACK,
-        content=ft.Column(
+        content=ft.Row(controls=[ft.Column(
             alignment=ft.MainAxisAlignment.SPACE_EVENLY,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             expand=True,
@@ -7782,7 +8025,7 @@ def main(page: ft.Page):
                     ],
                 ),
             ],
-        ),
+        ), barra_volumen_coche]),
     )
     # ================= FIN MODO COCHE =================
 
@@ -8739,7 +8982,7 @@ def main(page: ft.Page):
 
     async def _pausar_por_desconexion_auriculares():
         nonlocal esta_reproduciendo, pausado_por_usuario
-        if not esta_reproduciendo:
+        if not esta_reproduciendo or not ajustes["pausa_auriculares"]:
             return
         pausado_por_usuario = True
         esta_reproduciendo = False
@@ -8785,6 +9028,7 @@ def main(page: ft.Page):
 
     async def inicializar_app():
         limpiar_temporales_stream()
+        _cargar_ajustes()
         _cargar_historial_disco()        
         
         actualizar_lista_historial_ui() 
