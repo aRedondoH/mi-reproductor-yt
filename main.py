@@ -857,16 +857,15 @@ def main(page: ft.Page):
                 if video_player:
                     configurar_modo_visual_video(False)
                     modo_video_yt = False
-                    if not playlist_local_cargada:
-                        video_player.playlist = [
-                            ftv.VideoMedia(resource=_ruta_media(f))
-                            for f in canciones_locales
-                        ]
-                        playlist_local_cargada = True
-                        video_player.update()
-                        await asyncio.sleep(0.1)
+                    # Solo la pista actual: con carpetas grandes, mandar toda la lista
+                    # al reproductor nativo bloqueaba la app y desincronizaba el índice
+                    video_player.playlist = [ftv.VideoMedia(resource=ruta_completa)]
+                    video_player.update()
+                    await asyncio.sleep(0.1)
+                    if mi_token != token_reproduccion:
+                        return
 
-                    await video_player.jump_to(indice_actual)
+                    await video_player.jump_to(0)
                     await video_player.play()
                     if pitch_porcentaje != 0.0: 
                         await _aplicar_pitch_al_motor()
@@ -1219,7 +1218,8 @@ def main(page: ft.Page):
     fila_subcarpetas_ui = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6, visible=False)
 
     def filtrar_biblioteca_local(e):
-        nonlocal filtro_biblioteca
+        nonlocal filtro_biblioteca, inicio_lista
+        inicio_lista = 0
         filtro_biblioteca = (e.control.value or "").strip().lower()
         actualizar_lista_ui()
 
@@ -1368,12 +1368,17 @@ def main(page: ft.Page):
         nonlocal canciones_locales, indice_actual, playlist_local_cargada
         exts = (".m4a", ".mp3", ".webm", ".opus", ".ogg", ".wav", ".flac", ".aac")
         try:
-            archivos = [
-                f for f in os.listdir(ruta_actual)
-                if os.path.isfile(os.path.join(ruta_actual, f)) and f.lower().endswith(exts)
-            ]
-            archivos.sort(key=lambda x: os.path.getmtime(os.path.join(ruta_actual, x)), reverse=True)
-            canciones_locales = archivos
+            # scandir: una sola pasada, mucho más rápido en carpetas grandes
+            fechados = []
+            with os.scandir(ruta_actual) as entradas:
+                for ent in entradas:
+                    try:
+                        if ent.name.lower().endswith(exts) and ent.is_file():
+                            fechados.append((ent.stat().st_mtime, ent.name))
+                    except OSError:
+                        continue
+            fechados.sort(reverse=True)
+            canciones_locales = [nombre for _, nombre in fechados]
 
             subcarpetas = sorted([
                 d for d in os.listdir(ruta_actual)
@@ -1449,18 +1454,6 @@ def main(page: ft.Page):
         playlist_local_cargada = False
         if indice_actual >= len(canciones_locales):
             indice_actual = -1
-        if video_player and canciones_locales and not modo_video_yt:
-            def _ruta_scan(arch):
-                if os.path.exists("/storage/emulated/0"):
-                    return os.path.join(ruta_actual, arch)
-                rel = os.path.relpath(os.path.join(ruta_actual, arch), raiz_assets).replace("\\", "/")
-                return f"/{rel}"
-
-            video_player.playlist = [
-                ftv.VideoMedia(resource=_ruta_scan(f))
-                for f in canciones_locales
-            ]
-            playlist_local_cargada = True
         actualizar_lista_ui()
 
 
@@ -2115,6 +2108,8 @@ def main(page: ft.Page):
         factor = 1.0 + pitch_porcentaje / 100.0
         slider_progreso_max_saliente = slider_progreso.max
         cola = None
+        posicion_inicial = slider_progreso.value
+        t_cambio = time.monotonic()
         ratio, ritmo_sale, ritmo_entra = 1.0, None, None
         es_local = not modo_video_yt and 0 <= indice_actual < len(canciones_locales)
         ruta_sale = _clave(canciones_locales[indice_actual]) if es_local else None
@@ -2132,11 +2127,16 @@ def main(page: ft.Page):
                 if origen:
                     try:
                         audio_reserva.src = origen
-                        audio_reserva.volume = ajustes["volumen"]
+                        # Preparar en silencio para que no se oiga el principio otra vez
+                        audio_reserva.volume = 0.0
                         audio_reserva.playback_rate = factor
                         audio_reserva.update()
-                        await audio_reserva.play()
-                        await audio_reserva.seek(ft.Duration(milliseconds=int(slider_progreso.value)))
+                        await asyncio.wait_for(audio_reserva.play(), timeout=4.0)
+                        await asyncio.wait_for(audio_reserva.seek(ft.Duration(
+                            milliseconds=int(pos_activa_ms or slider_progreso.value) + 250)), timeout=4.0)
+                        await asyncio.sleep(0.2)
+                        audio_reserva.volume = ajustes["volumen"]
+                        audio_reserva.update()
                         cola = audio_reserva
                     except Exception:
                         cola = None
@@ -2154,10 +2154,12 @@ def main(page: ft.Page):
             finally:
                 cambio_por_fundido = False
             mi_token = token_reproduccion
+            if video_player:
+                pos_activa_ms = 0
 
             # No empezar a cruzar hasta que la nueva suene de verdad
             limite = time.monotonic() + 6.0
-            while not video_player and pos_activa_ms <= 0 and time.monotonic() < limite:
+            while pos_activa_ms <= 0 and time.monotonic() < limite:
                 await asyncio.sleep(0.05)
 
             if modo_dj and cola and not video_player:
@@ -2185,6 +2187,11 @@ def main(page: ft.Page):
                             pass
                 restante = (slider_progreso_max_saliente - await _posicion_s(cola) * 1000) / 1000.0 / factor
                 duracion = max(2.0, min(duracion, restante - 0.2))
+
+            if video_player:
+                # La saliente ha seguido sonando mientras cargaba la nueva
+                restante = (slider_progreso_max_saliente - posicion_inicial) / 1000.0 / factor
+                duracion = max(1.5, min(duracion, restante - (time.monotonic() - t_cambio) - 0.2))
 
             inicio = time.monotonic()
             while transicion_activa and esta_reproduciendo and mi_token == token_reproduccion:
@@ -2235,6 +2242,7 @@ def main(page: ft.Page):
             return
         pos_ms = e.data.in_milliseconds if hasattr(e.data, "in_milliseconds") else int(e.data or 0)
         pos_ms = max(0, pos_ms)
+        _anotar_posicion(pos_ms)
 
         if (
             esta_reproduciendo
@@ -2246,6 +2254,7 @@ def main(page: ft.Page):
             and slider_progreso.max > 15000
             and slider_progreso.value > (slider_progreso.max - 3000)
             and pos_ms < 1500
+            and modo_video_yt
         ):
 
             if modo_aleatorio or modo_repetir == "one" or cola_usuario or solo_gustan or lista_activa:
@@ -2265,15 +2274,6 @@ def main(page: ft.Page):
                 registrar_en_historial(tit_sig, "stream", v_sig)
                 page.run_task(actualizar_notificacion_bloqueo, titulo_custom=tit_sig)
                 page.run_task(precargar_siguiente_yt, token_cola_stream)
-            elif not modo_video_yt and canciones_locales and (indice_actual + 1) < len(canciones_locales):
-                indice_actual += 1
-                nom_sig = canciones_locales[indice_actual]
-                tit_local = os.path.splitext(nom_sig)[0]
-                lbl_cancion_actual.value = tit_local
-                slider_progreso.value = 0
-                slider_progreso.max = 100
-                registrar_en_historial(tit_local, "local", os.path.join(ruta_actual, nom_sig))
-                page.run_task(actualizar_notificacion_bloqueo)
 
         if not arrastrando_slider:
             if slider_progreso.max > 1000:
@@ -3277,6 +3277,8 @@ def main(page: ft.Page):
                     ruta_f = os.path.join(carpeta_cache, archivo)
                     if os.path.isfile(ruta_f):
                         os.remove(ruta_f)
+                    elif os.path.isdir(ruta_f):
+                        shutil.rmtree(ruta_f, ignore_errors=True)
                 except Exception:
                     pass
 
@@ -6250,6 +6252,7 @@ def main(page: ft.Page):
 
 
     listas_para_precargar = []
+    consultas_para_precargar = []
     cache_colas_para_ti = {}  # clave -> (lista_canciones, timestamp_expira)
 
     def _obtener_canciones_sueltas_spotify(artistas_lista):
@@ -6258,9 +6261,7 @@ def main(page: ft.Page):
         if clave_cache in cache_colas_para_ti:
             cola_guardada, expira = cache_colas_para_ti[clave_cache]
             if ahora < expira and cola_guardada:
-                copia = list(cola_guardada)
-                random.shuffle(copia)
-                return copia
+                return list(cola_guardada)
 
         ctx = ssl.create_default_context()
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36"
@@ -7476,6 +7477,9 @@ def main(page: ft.Page):
             
 
         def _fila_listas(titulo_fila, subtitulo_fila, datos):
+            for _, _, q, modo, _, _ in datos:
+                if (q, modo) not in consultas_para_precargar:
+                    consultas_para_precargar.append((q, modo))
             tarjetas = [
                 _crear_tarjeta_cuadrada_spotify(
                     nom, desc, color, icono,
@@ -8414,6 +8418,7 @@ def main(page: ft.Page):
                     if dur_s <= 0:
                         dur_s = _obtener_duracion_nativa_s(ruta_f)
 
+                    time.sleep(0.005)  # ceder CPU a la interfaz y al audio
                     duraciones_cache[ruta_f] = formatear_tiempo(int(dur_s * 1000)) if dur_s > 0 else ""
                     hubo_nuevas = True
 
@@ -8423,7 +8428,25 @@ def main(page: ft.Page):
             calculando_duraciones = False
 
 
-    def actualizar_lista_ui():
+    LOTE_LISTA = 100
+    inicio_lista = 0
+
+    def _mover_lote(paso):
+        nonlocal inicio_lista
+        inicio_lista = max(0, inicio_lista + paso)
+        actualizar_lista_ui(seguir_actual=False)
+
+    def _boton_lote(texto, paso):
+        return ft.Container(
+            alignment=ft.Alignment.CENTER,
+            content=ft.TextButton(texto, on_click=lambda _: _mover_lote(paso)),
+        )
+
+    def actualizar_lista_ui(seguir_actual=True):
+        nonlocal inicio_lista
+        # Sin pantalla no se redibuja: al volver a la app se repinta (RESUME)
+        if app_en_segundo_plano:
+            return
         lista_canciones_ui.controls.clear()
         faltan_duraciones = False
 
@@ -8433,15 +8456,23 @@ def main(page: ft.Page):
         elif orden_biblioteca == "Más escuchadas":
             orden.sort(key=lambda i: -veces.get(_clave(canciones_locales[i]), 0))
 
-        for i in orden:
-            archivo = canciones_locales[i]
-            if lista_activa in listas and _clave(archivo) not in listas[lista_activa]:
-                continue
-            if solo_gustan and _clave(archivo) not in gustan:
-                continue
-            if filtro_biblioteca and filtro_biblioteca not in archivo.lower():
-                continue
+        if lista_activa in listas:
+            orden = [i for i in orden if _clave(canciones_locales[i]) in listas[lista_activa]]
+        if solo_gustan:
+            orden = [i for i in orden if _clave(canciones_locales[i]) in gustan]
+        if filtro_biblioteca:
+            orden = [i for i in orden if filtro_biblioteca in canciones_locales[i].lower()]
 
+        pos_actual = orden.index(indice_actual) if indice_actual in orden else -1
+        if seguir_actual and pos_actual >= 0 and not inicio_lista <= pos_actual < inicio_lista + LOTE_LISTA:
+            inicio_lista = max(0, pos_actual - 10)
+        if inicio_lista >= len(orden):
+            inicio_lista = 0
+        if inicio_lista > 0:
+            lista_canciones_ui.controls.append(_boton_lote("▲ Anteriores", -LOTE_LISTA))
+
+        for i in orden[inicio_lista:inicio_lista + LOTE_LISTA]:
+            archivo = canciones_locales[i]
             es_actual = (i == indice_actual)
             ruta_caratula = obtener_caratula(archivo)
             ruta_completa_arch = os.path.join(ruta_actual, archivo)
@@ -8526,13 +8557,18 @@ def main(page: ft.Page):
             )
             lista_canciones_ui.controls.append(fila_cancion)
 
+        restantes = len(orden) - inicio_lista - LOTE_LISTA
+        if restantes > 0:
+            lista_canciones_ui.controls.append(_boton_lote(f"▼ Ver más ({restantes})", LOTE_LISTA))
+
         page.update()
-        if 0 <= indice_actual < len(canciones_locales) and not filtro_biblioteca:
+        if seguir_actual and pos_actual >= 0 and not filtro_biblioteca:
             async def _scroll_diferido():
                 await asyncio.sleep(0.15)
                 try:
-                    lista_canciones_ui.scroll_to(
-                        offset=max(0, (orden.index(indice_actual) - 2) * 60),
+                    fila = pos_actual - inicio_lista + (1 if inicio_lista else 0)
+                    await lista_canciones_ui.scroll_to(
+                        offset=max(0, (fila - 2) * 60),
                         duration=300,
                     )
                 except Exception:
@@ -8571,7 +8607,8 @@ def main(page: ft.Page):
                     )
                 )
         elif not modo_video_yt and canciones_locales:
-            for i, archivo in enumerate(canciones_locales):
+            desde = max(0, indice_actual - 10)
+            for i, archivo in enumerate(canciones_locales[desde:desde + 100], desde):
                 es_actual = (i == indice_actual)
                 titulo = os.path.splitext(archivo)[0]
                 dur_cola = duraciones_cache.get(os.path.join(ruta_actual, archivo), "")
@@ -9021,7 +9058,7 @@ def main(page: ft.Page):
                 anteriores, en_llamada_antes = actuales, en_llamada
             except Exception:
                 pass
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(1.0)
 
 
 
@@ -9114,6 +9151,23 @@ def main(page: ft.Page):
         else:
             escanear_canciones()
             
+        ultima_cancion = await prefs.get("ultima_cancion")
+        ultima_pos = await prefs.get("ultima_posicion_ms")
+        if ultima_cancion and ultima_cancion in canciones_locales and not page.web:
+            pos_ms = int(ultima_pos or 0)
+            _anotar_posicion(0)
+            await reproducir_indice(canciones_locales.index(ultima_cancion))
+            if pos_ms > 0:
+                # Saltar solo cuando el reproductor ya esté sonando
+                limite = time.monotonic() + 5.0
+                while pos_activa_ms <= 0 and time.monotonic() < limite:
+                    await asyncio.sleep(0.1)
+                try:
+                    await _saltar_a(pos_ms)
+                except Exception:
+                    pass
+            actualizar_lista_ui()
+
         # page.run_task(cargar_radios)
         # if await prefs.get("spotify_sp_dc"):
             # page.run_task(cargar_playlists_spotify)
@@ -9124,25 +9178,6 @@ def main(page: ft.Page):
             lbl_estado_spotify.value = "Reconectando con Spotify..."
             page.update()
             page.run_task(cargar_playlists_spotify)
-
-
-        ultima_cancion = await prefs.get("ultima_cancion")
-        ultima_pos = await prefs.get("ultima_posicion_ms")
-        if ultima_cancion and ultima_cancion in canciones_locales and not page.web:
-            idx_restaurar = canciones_locales.index(ultima_cancion)
-            pos_ms = int(ultima_pos or 0)
-            await reproducir_indice(idx_restaurar)
-            await asyncio.sleep(0.35)
-            try:
-                lista_canciones_ui.scroll_to(key=f"song_{idx_restaurar}", duration=300)
-            except Exception:
-                pass
-            if pos_ms > 0:
-                destino = ft.Duration(milliseconds=pos_ms)
-                if video_player:
-                    await video_player.seek(destino)
-                else:
-                    await audio_player.seek(destino)
 
 
     ruta_para_ti = os.path.join(raiz_assets, ".para_ti.json")
@@ -9161,6 +9196,18 @@ def main(page: ft.Page):
 
     _obtener_radar_novedades = _con_cache("radar_", _obtener_radar_novedades)
     _obtener_sesiones_nuevas_favoritos = _con_cache("sesiones_", _obtener_sesiones_nuevas_favoritos)
+
+    _buscar_cola_red = _buscar_cola
+
+    def _buscar_cola(consulta, modo):
+        k = f"q_{modo}_{consulta}"
+        guardada = cache_colas_para_ti.get(k)
+        if guardada and time.monotonic() < guardada[1]:
+            return list(guardada[0])
+        cola = _buscar_cola_red(consulta, modo)
+        if cola:
+            cache_colas_para_ti[k] = (list(cola), time.monotonic() + 3600)
+        return cola
 
     async def _precalentar_para_ti_bg():
         # 1) Al instante: las listas guardadas la última vez
@@ -9199,12 +9246,21 @@ def main(page: ft.Page):
             trabajos.append(_preparar(_obtener_radar_novedades, list(artistas)))
             trabajos.append(_preparar(_obtener_sesiones_nuevas_favoritos, list(artistas)))
         trabajos += [_preparar(_obtener_canciones_sueltas_spotify, list(g)) for g in grupos]
+        def _guardar_listas():
+            try:
+                copia = dict(cache_colas_para_ti)
+                with open(ruta_para_ti + ".tmp", "w", encoding="utf-8") as fh:
+                    json.dump({"fecha": fecha, "listas": {k: v[0] for k, v in copia.items()}}, fh)
+                os.replace(ruta_para_ti + ".tmp", ruta_para_ti)
+            except (OSError, TypeError):
+                pass
+
         await asyncio.gather(*trabajos)
-        try:
-            with open(ruta_para_ti, "w", encoding="utf-8") as fh:
-                json.dump({"fecha": fecha, "listas": {k: v[0] for k, v in cache_colas_para_ti.items()}}, fh)
-        except (OSError, TypeError):
-            pass
+        _guardar_listas()
+        # Listas por búsqueda: de una en una y guardando cada una
+        for consulta, modo in list(consultas_para_precargar):
+            await _preparar(_buscar_cola, consulta, modo)
+            _guardar_listas()
 
 
 
