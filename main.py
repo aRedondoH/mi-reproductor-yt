@@ -2415,13 +2415,16 @@ def main(page: ft.Page):
             and not radio_actual_url
             and not cambiando_pista
             and not arrastrando_slider
-            and not app_en_segundo_plano
             and time.monotonic() >= ignorar_estados_hasta
             and slider_progreso.max > 15000
             and slider_progreso.value > (slider_progreso.max - 3000)
             and pos_ms < 1500
-            and modo_video_yt
         ):
+            ignorar_estados_hasta = time.monotonic() + 3.0
+            page.run_task(siguiente_cancion, None, True)
+            return
+
+
 
             if modo_aleatorio or modo_repetir == "one" or cola_usuario or solo_gustan or lista_activa:
                 # La lista nativa avanza en orden: imponer aleatorio / repetir una
@@ -2448,8 +2451,8 @@ def main(page: ft.Page):
                 _comprobar_transicion_global(pos_ms)
 
                 if (
-                    modo_video_yt
-                    and esta_reproduciendo
+                    esta_reproduciendo
+                    and not radio_actual_url
                     and not cambiando_pista
                     and not en_transicion_global
                     and time.monotonic() >= ignorar_estados_hasta
@@ -2457,6 +2460,7 @@ def main(page: ft.Page):
                 ):
                     ignorar_estados_hasta = time.monotonic() + 3.0
                     page.run_task(siguiente_cancion, None, True)
+
             else:
                 slider_progreso.value = 0
                 lbl_tiempo.value = f"{formatear_tiempo(pos_ms)} / --:--"
@@ -2552,15 +2556,13 @@ def main(page: ft.Page):
     # 2. Reemplaza la función _cargar_en_video (línea ~955) por la de main(50):
     async def _cargar_en_video(recurso):
         motor = video_player
-        try:
-            await motor.pause()
-        except Exception:
-            pass
         motor.playlist = [ftv.VideoMedia(resource=recurso)]
         motor.update()
         await asyncio.sleep(0.15)
         await asyncio.wait_for(motor.jump_to(0), timeout=4.0)
         await asyncio.wait_for(motor.play(), timeout=4.0)
+
+
 
 
     def _crear_plato():
@@ -9289,6 +9291,7 @@ def main(page: ft.Page):
         ], spacing=2),
     )
 
+    _sensor_bt_audio = None
 
     async def _pausar_por_desconexion_auriculares():
         nonlocal esta_reproduciendo, pausado_por_usuario
@@ -9309,29 +9312,69 @@ def main(page: ft.Page):
             page.update()
         await actualizar_notificacion_bloqueo()
 
+    def _crear_wav_silencio_sensor():
+        """Genera un WAV silencioso de 1s para mantener WakeLock, AudioFocus y ACTION_AUDIO_BECOMING_NOISY."""
+        import wave
+        ruta_wav = os.path.join(raiz_assets, ".bt_sensor_silence.wav")
+        if not os.path.isfile(ruta_wav):
+            with wave.open(ruta_wav, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(8000)
+                wf.writeframes(b"\x00\x00" * 8000)
+        return ruta_wav
+
+    async def _on_sensor_bt_state(e: fta.AudioStateChangeEvent):
+        if e.state == fta.AudioState.PAUSED and esta_reproduciendo and not pausado_por_usuario and not cambiando_pista:
+            await _pausar_por_desconexion_auriculares()
+
     async def _vigilar_desconexion_bluetooth():
-        """Pausa si desaparecen los auriculares (Bluetooth o cable) o entra una llamada."""
-        try:
-            from jnius import autoclass, cast
-            actividad = autoclass(os.getenv("MAIN_ACTIVITY_HOST_CLASS_NAME")).mActivity
-            gestor = cast("android.media.AudioManager", actividad.getSystemService("audio"))
-        except Exception as ex:
-            _aviso(f"Sin detección de auriculares: {str(ex)[:60]}")
+        """Mantiene activo el WakeLock, AudioFocus y receptor nativo de auriculares en Android."""
+        nonlocal _sensor_bt_audio
+        if not es_android or not video_player:
             return
-        # cable (3, 4), Bluetooth A2DP (8), USB (22), Bluetooth LE (26, 27)
-        tipos = {3, 4, 8, 22, 26, 27}
-        anteriores = set()
-        en_llamada_antes = False
-        while True:
+        try:
+            ruta_silencio = await asyncio.to_thread(_crear_wav_silencio_sensor)
             try:
-                actuales = {d.getId() for d in gestor.getDevices(2) if d.getType() in tipos}
-                en_llamada = gestor.getMode() in (1, 2)
-                if (anteriores - actuales) or (en_llamada and not en_llamada_antes):
-                    await _pausar_por_desconexion_auriculares()
-                anteriores, en_llamada_antes = actuales, en_llamada
-            except Exception:
-                pass
-            await asyncio.sleep(1.0)
+                ctx_sensor = fta.AudioContext(
+                    focus=fta.AudioFocus.GAIN,
+                    respect_silence=False,
+                    stay_awake=True,
+                )
+            except TypeError:
+                ctx_sensor = fta.AudioContext(
+                    focus=fta.AudioFocus.GAIN,
+                    respect_silence=False,
+                )
+
+            _sensor_bt_audio = fta.Audio(
+                src=ruta_silencio,
+                autoplay=False,
+                volume=0.0,
+                release_mode=fta.ReleaseMode.LOOP,
+                context=ctx_sensor,
+                on_state_change=_on_sensor_bt_state,
+            )
+            page.services.append(_sensor_bt_audio) if hasattr(page, "services") else page.overlay.append(_sensor_bt_audio)
+            page.update()
+
+            estaba_activo = False
+            while True:
+                await asyncio.sleep(0.5)
+                debe_estar_activo = bool(esta_reproduciendo and not pausado_por_usuario)
+                if debe_estar_activo and not estaba_activo:
+                    try:
+                        await _sensor_bt_audio.play()
+                    except Exception:
+                        pass
+                elif not debe_estar_activo and estaba_activo:
+                    try:
+                        await _sensor_bt_audio.pause()
+                    except Exception:
+                        pass
+                estaba_activo = debe_estar_activo
+        except Exception:
+            pass
 
 
 
