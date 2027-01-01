@@ -313,7 +313,8 @@ def main(page: ft.Page):
             playlist_local_cargada = False
             if video_player:
                 video_player.playlist = []
-                video_player.update()
+                if not app_en_segundo_plano:
+                    video_player.update()
             lbl_ruta_actual.value = formatear_ruta_corta(ruta_actual)
             page.run_task(prefs.set, "ultima_carpeta", nueva_ruta)
             try:
@@ -2556,13 +2557,15 @@ def main(page: ft.Page):
     # 2. Reemplaza la función _cargar_en_video (línea ~955) por la de main(50):
     async def _cargar_en_video(recurso):
         motor = video_player
-        motor.playlist = [ftv.VideoMedia(resource=recurso)]
-        motor.update()
-        await asyncio.sleep(0.15)
-        await asyncio.wait_for(motor.jump_to(0), timeout=4.0)
+        n_prev = len(motor.playlist or [])
+        await motor.playlist_add(ftv.VideoMedia(resource=recurso))
+        await asyncio.wait_for(motor.jump_to(n_prev), timeout=4.0)
         await asyncio.wait_for(motor.play(), timeout=4.0)
-
-
+        for _ in range(n_prev):
+            try:
+                await motor.playlist_remove(0)
+            except Exception:
+                break
 
 
     def _crear_plato():
