@@ -608,14 +608,16 @@ def main(page: ft.Page):
         )
         page.services.append(audio_player) if hasattr(page, "services") else page.overlay.append(audio_player)
 
+    # 1. En la creación de audio_reserva (línea ~365), usa siempre AudioFocus.GAIN:
     audio_reserva = fta.Audio(
         autoplay=False,
         release_mode=fta.ReleaseMode.STOP,
-        context=fta.AudioContext(focus=getattr(fta.AudioFocus, "NONE", fta.AudioFocus.GAIN) if es_android else fta.AudioFocus.GAIN, respect_silence=False),
+        context=fta.AudioContext(focus=fta.AudioFocus.GAIN, respect_silence=False),
         on_position_change=on_position_changed if audio_player else None,
         on_duration_change=on_duration_changed if audio_player else None,
         on_state_change=on_state_changed if audio_player else None,
     )
+
     page.services.append(audio_reserva) if hasattr(page, "services") else page.overlay.append(audio_reserva)
     saliente = None          # reproductor de la canción que se está yendo
     pos_activa_ms = 0        # posición del reproductor activo
@@ -2547,20 +2549,19 @@ def main(page: ft.Page):
         except (TypeError, AttributeError):
             pass  # versión de flet-video sin mpv_properties
 
+    # 2. Reemplaza la función _cargar_en_video (línea ~955) por la de main(50):
     async def _cargar_en_video(recurso):
-        """Carga y reproduce con órdenes directas: no espera a que se redibuje la pantalla."""
         motor = video_player
-        media = ftv.VideoMedia(resource=recurso)
         try:
-            await asyncio.wait_for(motor.playlist_add(media), timeout=4.0)
-        except AttributeError:
-            motor.playlist = [media]
-            motor.update()
-            await asyncio.sleep(0.1)
-        await asyncio.wait_for(motor.jump_to(len(motor.playlist) - 1), timeout=4.0)
+            await motor.pause()
+        except Exception:
+            pass
+        motor.playlist = [ftv.VideoMedia(resource=recurso)]
+        motor.update()
+        await asyncio.sleep(0.15)
+        await asyncio.wait_for(motor.jump_to(0), timeout=4.0)
         await asyncio.wait_for(motor.play(), timeout=4.0)
-        while len(motor.playlist) > 1:
-            await asyncio.wait_for(motor.playlist_remove(0), timeout=4.0)
+
 
     def _crear_plato():
         plato = ftv.Video(
@@ -4340,7 +4341,7 @@ def main(page: ft.Page):
     dd_pais_radio = ft.Dropdown(
         label="País",
         value="ES",
-        width=125,
+        width=155,
         dense=True,
         text_size=13,
         border=ft.OutlineInputBorder(border_radius=10),
@@ -4350,12 +4351,22 @@ def main(page: ft.Page):
             ft.dropdown.Option("US", "🇺🇸 EE.UU."),
             ft.dropdown.Option("FR", "🇫🇷 Francia"),
             ft.dropdown.Option("DE", "🇩🇪 Alemania"),
+            ft.dropdown.Option("IT", "🇮🇹 Italia"),
+            ft.dropdown.Option("PT", "🇵🇹 Portugal"),
+            ft.dropdown.Option("NL", "🇳🇱 Países Bajos"),
+            ft.dropdown.Option("BE", "🇧🇪 Bélgica"),
+            ft.dropdown.Option("CH", "🇨🇭 Suiza"),
             ft.dropdown.Option("MX", "🇲🇽 México"),
             ft.dropdown.Option("AR", "🇦🇷 Argentina"),
+            ft.dropdown.Option("CO", "🇨🇴 Colombia"),
+            ft.dropdown.Option("CL", "🇨🇱 Chile"),
+            ft.dropdown.Option("BR", "🇧🇷 Brasil"),
+            ft.dropdown.Option("JP", "🇯🇵 Japón"),
             ft.dropdown.Option("", "🌍 Global"),
         ],
         on_select=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, dd_categoria_radio.value),
     )
+
 
     dd_categoria_radio = ft.Dropdown(
         label="Categoría",
@@ -5328,6 +5339,16 @@ def main(page: ft.Page):
         ),
     )
 
+    # Añade este botón junto a btn_grabar_radio:
+    btn_parar_radio = ft.IconButton(
+        icon=ft.Icons.STOP_CIRCLE_ROUNDED,
+        icon_size=22,
+        icon_color=ft.Colors.RED_400,
+        tooltip="Detener radio",
+        on_click=_parar_radio,
+    )
+
+    # Y deja vista_radio así (sin panel_radio_activa):
     vista_radio = ft.Column(
         expand=True,
         controls=[
@@ -5338,7 +5359,7 @@ def main(page: ft.Page):
                     controls=[
                         ft.Row(spacing=6, controls=[dd_pais_radio, dd_categoria_radio]),
                         ft.Row(
-                            spacing=4,
+                            spacing=2,
                             controls=[
                                 txt_buscar_radio,
                                 ft.IconButton(
@@ -5348,6 +5369,7 @@ def main(page: ft.Page):
                                     tooltip="Buscar emisora",
                                     on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
                                 ),
+                                btn_parar_radio,
                                 btn_grabar_radio,
                                 ft.IconButton(
                                     icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
@@ -5369,10 +5391,10 @@ def main(page: ft.Page):
                     ],
                 ),
             ),
-            panel_radio_activa,
             lista_radios_ui,
         ],
     )
+
 
 
 
