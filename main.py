@@ -515,16 +515,19 @@ def main(page: ft.Page):
         except Exception:
             pass
 
+    def _volumen_usuario():
+        return 0.0 if silenciado else ajustes["volumen"]
+
     def _aplicar_ganancia(amp):
         nonlocal ganancia_fade
         ganancia_fade = max(0.0, min(1.0, float(amp)))
         try:
             if video_player:
                 # El volumen de mpv es cúbico: se compensa con la raíz cúbica
-                video_player.volume = round(100.0 * (ganancia_fade * ajustes["volumen"]) ** (1.0 / 3.0), 1)
+                video_player.volume = round(100.0 * (ganancia_fade * _volumen_usuario()) ** (1.0 / 3.0), 1)
                 video_player.update()
             elif audio_player:
-                audio_player.volume = round(ganancia_fade * ajustes["volumen"], 3)
+                audio_player.volume = round(ganancia_fade * _volumen_usuario(), 3)
                 audio_player.update()
         except Exception:
             pass
@@ -565,6 +568,8 @@ def main(page: ft.Page):
 
     
     app_en_segundo_plano = False
+    pantalla_oculta = False   # sin fotogramas: Flutter no aplica cambios de propiedades
+    silenciado = False        # mute del modo coche (no se guarda)
 
     try:
         audio_context = fta.AudioContext(
@@ -859,14 +864,9 @@ def main(page: ft.Page):
                     modo_video_yt = False
                     # Solo la pista actual: con carpetas grandes, mandar toda la lista
                     # al reproductor nativo bloqueaba la app y desincronizaba el índice
-                    video_player.playlist = [ftv.VideoMedia(resource=ruta_completa)]
-                    video_player.update()
-                    await asyncio.sleep(0.1)
+                    await _cargar_en_video(ruta_completa)
                     if mi_token != token_reproduccion:
                         return
-
-                    await video_player.jump_to(0)
-                    await video_player.play()
                     if pitch_porcentaje != 0.0: 
                         await _aplicar_pitch_al_motor()
                     esta_reproduciendo = True
@@ -2020,7 +2020,10 @@ def main(page: ft.Page):
             return
 
         # La bajada dura la mitad de la transición: empezar ahí para no recortar el final
-        if 1.0 < restante_s <= duracion + (3.0 if modo_dj else 1.2):
+        # Con la pantalla apagada no se pueden mover volúmenes: cambio normal al terminar
+        if pantalla_oculta:
+            return
+        if 1.0 < restante_s <= duracion + (6.0 if modo_dj else 1.2):
             transicion_programada = True
             page.run_task(_ejecutar_transicion_global_pista)
 
@@ -2042,7 +2045,9 @@ def main(page: ft.Page):
         orden += ["-i", ruta, "-t", "40", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
         crudo = subprocess.run(orden, capture_output=True, timeout=30).stdout
         muestras = array("h", crudo[: len(crudo) // 2 * 2])
-        energia = [sum(map(abs, muestras[i:i + 80])) for i in range(0, len(muestras) - 80, 80)]
+        # Bloques de 26 muestras: filtra agudos y deja que manden bombo y bajo
+        energia = [sum(abs(sum(muestras[j:j + 26])) for j in range(i, i + 78, 26))
+                   for i in range(0, len(muestras) - 80, 80)]
         desfase = max(0.0, _duracion_real(ruta) - len(muestras) / 8000) if final else 0.0
         return energia, desfase
 
@@ -2106,7 +2111,9 @@ def main(page: ft.Page):
                         break
             mono = array("h", bytes(pcm[: len(pcm) // 2 * 2]))[::canales]
             salto = hz / 100.0
-            energia = [sum(map(abs, mono[int(i * salto):int((i + 1) * salto):4]))
+            ancho = max(1, int(hz / 300))  # filtro paso bajo sencillo: bombo y bajo
+            energia = [sum(abs(sum(mono[j:j + ancho]))
+                           for j in range(int(i * salto), int((i + 1) * salto), ancho))
                        for i in range(int(len(mono) / salto))]
             return energia, (inicio_us or 0) / 1e6
         finally:
@@ -2134,11 +2141,24 @@ def main(page: ft.Page):
             mitad = max((m for m in (lag // 2 - 1, lag // 2, lag // 2 + 1) if 33 <= m <= 100), key=puntos.get, default=None)
             if mitad and puntos[mitad] >= 0.8 * puntos[lag]:
                 lag = mitad
-            a, b, c = puntos[lag - 1], puntos[lag], puntos[lag + 1]
-            if a - 2 * b + c:
-                lag += 0.5 * (a - c) / (a - 2 * b + c)
-            fase = max(range(int(lag)), key=lambda f: sum(golpes[int(f + k * lag)] for k in range(int((len(golpes) - f - 1) / lag))))
-            res = (6000.0 / lag, desfase + (fase + 1) * 0.01)
+            # Afinar tempo y fase justo en el tramo que se va a mezclar (28 s)
+            ini = max(0, len(golpes) - 2800) if final else 0
+            tramo = golpes[ini:ini + 2800]
+            suave = [max(tramo[max(0, i - 1):i + 2]) * 0.5 + v * 0.5 for i, v in enumerate(tramo)]
+            mejor = (0.0, float(lag), 0.0)
+            for paso in range(-30, 31):
+                l = lag * (1 + paso * 0.001)
+                for f in range(int(l)):
+                    idx = [int(f + k * l + 0.5) for k in range(int((len(suave) - f - 1.5) / l))]
+                    if idx:
+                        valor = sum(map(suave.__getitem__, idx)) / len(idx)
+                        if valor > mejor[0]:
+                            mejor = (valor, l, f)
+            fuerza, lag, fase = mejor
+            # Sin un pulso claro es mejor no forzar la sincronía
+            if fuerza < 1.8 * (sum(suave) / len(suave)):
+                return None
+            res = (6000.0 / lag, desfase + (ini + fase + 1) * 0.01)
         except Exception as ex:
             ultimo_error_dj[0] = str(ex)[:70]
             return None
@@ -2175,7 +2195,7 @@ def main(page: ft.Page):
             return ms / 1000.0 + (time.monotonic() - cuando) * (reproductor.playback_rate or 1.0)
 
     def _volumen_plato(reproductor, amp):
-        amp = max(0.0, min(1.0, amp)) * ajustes["volumen"]
+        amp = max(0.0, min(1.0, amp)) * _volumen_usuario()
         # mpv usa volumen cúbico (0-100); el otro motor, lineal (0-1)
         reproductor.volume = round(100.0 * amp ** (1.0 / 3.0), 1) if es_android and video_player else round(amp, 3)
         reproductor.update()
@@ -2265,25 +2285,53 @@ def main(page: ft.Page):
                         _estado_dj(f"DJ: {ritmo_entra[0]:.0f} → {ritmo_entra[0] * r:.0f} BPM, golpes sincronizados")
             sincronizar = bool(ritmo_sale and ritmo_entra)
 
+            async def _leer(reproductor):
+                antes = time.monotonic()
+                pos = await _posicion_s(reproductor)
+                return pos, (antes + time.monotonic()) / 2
+
             async def _desfase_s():
-                """Segundos que la entrante va por detrás del golpe de la saliente."""
-                sale, entra = await _posicion_s(cola), await _posicion_s(nuevo)
-                dif = ((sale - ritmo_sale[1]) * ritmo_sale[0] / 60
-                       - (entra - ritmo_entra[1]) * ritmo_entra[0] / 60 + 0.5) % 1 - 0.5
-                return dif * 60.0 / ritmo_entra[0], entra
+                """Segundos que la entrante va por detrás del golpe (mediana de 3 lecturas)."""
+                muestras = []
+                for _ in range(3):
+                    sale, t_sale = await _leer(cola)
+                    entra, t_entra = await _leer(nuevo)
+                    # Referir las dos posiciones al mismo instante
+                    sale += (t_entra - t_sale) * (cola.playback_rate or 1.0)
+                    dif = ((sale - ritmo_sale[1]) * ritmo_sale[0] / 60
+                           - (entra - ritmo_entra[1]) * ritmo_entra[0] / 60 + 0.5) % 1 - 0.5
+                    muestras.append((dif * 60.0 / ritmo_entra[0], entra))
+                return sorted(muestras)[1]
+
+            def _velocidad(correccion=0.0):
+                nuevo.playback_rate = factor * ratio * (1 + correccion)
+                nuevo.update()
 
             if sincronizar:
-                nuevo.playback_rate = factor * ratio
-                nuevo.update()
+                _velocidad()
                 pulso = 60.0 / (ritmo_sale[0] * factor)
                 duracion = max(8, round(duracion / pulso / 4) * 4) * pulso
-                try:  # primer cuadre, con la nueva todavía muda
-                    await asyncio.sleep(0.15)
-                    error, entra = await _desfase_s()
-                    await nuevo.seek(ft.Duration(milliseconds=max(0, int((entra + error) * 1000))))
-                    await asyncio.sleep(0.15)
+                try:  # cuadrar los golpes con la entrante todavía muda
+                    limite = time.monotonic() + 3.0
+                    ha_saltado = False
+                    while time.monotonic() < limite and mi_token == token_reproduccion:
+                        await asyncio.sleep(0.25)
+                        error, entra = await _desfase_s()
+                        if abs(error) < 0.015:
+                            break
+                        if abs(error) > 0.2 and not ha_saltado:
+                            ha_saltado = True
+                            await nuevo.seek(ft.Duration(milliseconds=max(0, int((entra + error) * 1000))))
+                        else:
+                            _velocidad(max(-0.08, min(0.08, error * 0.8)))
+                    _velocidad()
                 except Exception:
-                    pass
+                    _velocidad()
+
+            # Esperar al punto exacto de mezcla
+            while (mi_token == token_reproduccion and esta_reproduciendo
+                   and (maximo_saliente / 1000.0 - await _posicion_s_segura(cola, maximo_saliente, duracion)) / factor > duracion + 0.4):
+                await asyncio.sleep(0.1)
 
             # La saliente ha seguido sonando: no pasar de lo que le queda
             restante = (maximo_saliente / 1000.0 - await _posicion_s_segura(cola, maximo_saliente, duracion)) / factor
@@ -2294,23 +2342,28 @@ def main(page: ft.Page):
             while transicion_activa and esta_reproduciendo and mi_token == token_reproduccion:
                 x = min(1.0, (time.monotonic() - inicio) / duracion)
                 # Potencia constante: el volumen conjunto se percibe estable
-                sube, baja = x, x
                 if sincronizar:
-                    # Como en una mesa: entra pronto, conviven y la otra sale al final
-                    sube, baja = min(1.0, x / 0.6), max(0.0, (x - 0.4) / 0.6)
-                _aplicar_ganancia(math.sin(sube * math.pi / 2))
-                _volumen_plato(cola, math.cos(baja * math.pi / 2))
+                    # Como en una mesa: entra de fondo, relevo en el centro y salida limpia
+                    def _s(a, b):
+                        t = max(0.0, min(1.0, (x - a) / (b - a)))
+                        return t * t * (3 - 2 * t)
+                    entra_vol = 0.65 * _s(0.0, 0.35) + 0.35 * _s(0.42, 0.58)
+                    sale_vol = 1.0 - 0.35 * _s(0.42, 0.58) - 0.65 * _s(0.62, 1.0)
+                else:
+                    entra_vol, sale_vol = math.sin(x * math.pi / 2), math.cos(x * math.pi / 2)
+                _aplicar_ganancia(entra_vol)
+                _volumen_plato(cola, sale_vol)
                 if x >= 1.0:
                     break
-                if sincronizar and time.monotonic() - ultimo_ajuste >= 0.5:
+                if sincronizar and x < 0.7 and time.monotonic() - ultimo_ajuste >= 1.0:
                     ultimo_ajuste = time.monotonic()
                     try:  # empujón suave de velocidad, como un DJ con el plato
                         error, _ = await _desfase_s()
-                        nuevo.playback_rate = factor * ratio * (1 + max(-0.04, min(0.04, error * 0.6)))
-                        nuevo.update()
+                        # Margen muerto de 20 ms para que la velocidad no "baile"
+                        _velocidad(max(-0.015, min(0.015, error * 0.4)) if abs(error) > 0.02 else 0.0)
                     except Exception:
                         pass
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.05)
         finally:
             if cola:
                 try:
@@ -2493,6 +2546,21 @@ def main(page: ft.Page):
             extra_video["configuration"] = ftv.VideoConfiguration(mpv_properties=props)
         except (TypeError, AttributeError):
             pass  # versión de flet-video sin mpv_properties
+
+    async def _cargar_en_video(recurso):
+        """Carga y reproduce con órdenes directas: no espera a que se redibuje la pantalla."""
+        motor = video_player
+        media = ftv.VideoMedia(resource=recurso)
+        try:
+            await asyncio.wait_for(motor.playlist_add(media), timeout=4.0)
+        except AttributeError:
+            motor.playlist = [media]
+            motor.update()
+            await asyncio.sleep(0.1)
+        await asyncio.wait_for(motor.jump_to(len(motor.playlist) - 1), timeout=4.0)
+        await asyncio.wait_for(motor.play(), timeout=4.0)
+        while len(motor.playlist) > 1:
+            await asyncio.wait_for(motor.playlist_remove(0), timeout=4.0)
 
     def _crear_plato():
         plato = ftv.Video(
@@ -3325,13 +3393,11 @@ def main(page: ft.Page):
                 v_url, _ = videos_yt_actuales[idx]
                 if v_url in cache_streams_yt:
                     src_cache, _, _, _ = cache_streams_yt[v_url]
-                    video_player.playlist.append(ftv.VideoMedia(resource=src_cache))
+                    await video_player.playlist_add(ftv.VideoMedia(resource=src_cache))
                     pistas_en_playlist_nativa = len(video_player.playlist)
                     hubo_nuevas = True
                 else:
                     break
-            if hubo_nuevas and not app_en_segundo_plano:
-                video_player.update()
         except Exception:
             pass
 
@@ -3528,18 +3594,10 @@ def main(page: ft.Page):
                             await video_player.play()
                         else:
                             base_idx_stream_nativa = max(0, indice_video_yt)
-                            try:
-                                await video_player.pause()
-                            except Exception:
-                                pass
-                            video_player.playlist = [ftv.VideoMedia(resource=stream_url)]
+                            await _cargar_en_video(stream_url)
                             pistas_en_playlist_nativa = 1
-                            video_player.update()
-                            await asyncio.sleep(0.1)
                             if mi_token_rep != token_reproduccion:
                                 return
-                            await video_player.jump_to(0)
-                            await video_player.play()
 
                         if pitch_porcentaje != 0.0: 
                             await _aplicar_pitch_al_motor()
@@ -3594,7 +3652,9 @@ def main(page: ft.Page):
 
 
     async def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent):
-        nonlocal app_en_segundo_plano, ignorar_estados_hasta
+        nonlocal app_en_segundo_plano, ignorar_estados_hasta, pantalla_oculta
+        if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE):
+            pantalla_oculta = True
         if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE):
             app_en_segundo_plano = True
             if video_player and esta_reproduciendo and not pausado_por_usuario:
@@ -3608,6 +3668,8 @@ def main(page: ft.Page):
                     pass
         elif e.state == ft.AppLifecycleState.RESUME:
             app_en_segundo_plano = False
+            pantalla_oculta = False
+            _aplicar_ganancia(ganancia_fade)
             try:
                 if radio_actual_url:
                     actualizar_resaltado_radios()
@@ -4506,8 +4568,6 @@ def main(page: ft.Page):
         import collections
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        _FRAME_MP3_SILENCIO = b"\xff\xfb\x90\x00" + (b"\x00" * 413)
-
         historial_chunks = collections.deque(maxlen=2500)
         condicion = threading.Condition()
         content_type_holder = ["audio/mpeg"]
@@ -4667,12 +4727,9 @@ def main(page: ft.Page):
                         if radio_proxy_token != token_actual:
                             break
 
-                        if lote:
-                            for chunk in lote:
-                                self.wfile.write(chunk)
-                        else:
-                            if "mpeg" in content_type_holder[0].lower() or "mp3" in content_type_holder[0].lower():
-                                self.wfile.write(_FRAME_MP3_SILENCIO * 4)
+                        # Si no hay datos se espera: meter relleno rompía las tramas (chasquido)
+                        for chunk in lote:
+                            self.wfile.write(chunk)
                         self.wfile.flush()
                 except Exception:
                     pass
@@ -4689,6 +4746,15 @@ def main(page: ft.Page):
                 return None, None
             if primer_bloque_listo.wait(timeout=0.15):
                 break
+
+        # Colchón antes de sonar (~4 s a 128 kbps) para aguantar baches de cobertura
+        limite_colchon = time.monotonic() + 3.0
+        while (primer_bloque_listo.is_set() and radio_proxy_token == token_actual
+               and time.monotonic() < limite_colchon):
+            with condicion:
+                if sum(len(d) for _, d in historial_chunks) >= 64 * 1024:
+                    break
+            time.sleep(0.1)
 
         if not primer_bloque_listo.is_set() or radio_proxy_token != token_actual:
             threading.Thread(target=servidor.shutdown, daemon=True).start()
@@ -4821,16 +4887,9 @@ def main(page: ft.Page):
         try:
             if video_player:
                 configurar_modo_visual_video(False)
-                video_player.playlist = [ftv.VideoMedia(resource=url_buffer_local)]
-                video_player.update()
-                await asyncio.sleep(0.2)
-                if mi_token_radio != radio_proxy_token:
-                    return
-                await asyncio.wait_for(video_player.jump_to(0), timeout=4.0)
+                await _cargar_en_video(url_buffer_local)
                 if mi_token_radio != radio_proxy_token or mi_token_rep_radio != token_reproduccion:
                     return
-
-                await asyncio.wait_for(video_player.play(), timeout=4.0)
             else:
                 audio_player.src = url_buffer_local
                 audio_player.update()
@@ -4898,7 +4957,11 @@ def main(page: ft.Page):
 
 
 
+    peticion_radios = [0]
+
     async def cargar_radios(filtro="", categoria=""):
+        peticion_radios[0] += 1
+        mi_peticion = peticion_radios[0]
         lista_radios_ui.controls = [
             ft.Container(
                 padding=20,
@@ -4957,6 +5020,8 @@ def main(page: ft.Page):
 
         try:
             emisoras = await asyncio.to_thread(_fetch_radios)
+            if mi_peticion != peticion_radios[0]:
+                return  # ya se ha pedido otra búsqueda
             items = []
             for st in emisoras:
                 nombre = (st.get("name") or "Emisora").strip()
@@ -5050,7 +5115,13 @@ def main(page: ft.Page):
             elif categoria:
                 lbl_estado_radio.value = f"Top {len(items)} emisoras de {categoria.upper()}"
         except Exception as ex:
-            lista_radios_ui.controls = [ft.Text(f"Error cargando emisoras: {ex}", color=ft.Colors.RED_400)]
+            if mi_peticion != peticion_radios[0]:
+                return
+            lista_radios_ui.controls = [ft.Column([
+                ft.Text(f"Error cargando emisoras: {ex}", color=ft.Colors.RED_400),
+                ft.TextButton("Reintentar", icon=ft.Icons.REFRESH_ROUNDED,
+                              on_click=lambda e: page.run_task(cargar_radios, filtro, categoria)),
+            ])]
         page.update()
 
 
@@ -5235,6 +5306,28 @@ def main(page: ft.Page):
 
 
 
+    async def _parar_radio(e=None):
+        await detener_radio_activa()
+        btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+        btn_play_pause_coche.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+        lbl_estado_radio.value = "Radio detenida"
+        page.update()
+
+    panel_radio_activa = ft.Container(
+        bgcolor=ft.Colors.GREY_900, border_radius=12, padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+        content=ft.Row(
+            alignment=ft.MainAxisAlignment.CENTER,
+            controls=[
+                ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, tooltip="Favorita anterior",
+                              on_click=lambda e: page.run_task(anterior_cancion, None) if radio_actual_url else None),
+                ft.IconButton(icon=ft.Icons.STOP_CIRCLE_ROUNDED, icon_color=ft.Colors.RED_400, icon_size=34,
+                              tooltip="Parar radio", on_click=_parar_radio),
+                ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, tooltip="Favorita siguiente",
+                              on_click=lambda e: page.run_task(siguiente_cancion, None) if radio_actual_url else None),
+            ],
+        ),
+    )
+
     vista_radio = ft.Column(
         expand=True,
         controls=[
@@ -5276,6 +5369,7 @@ def main(page: ft.Page):
                     ],
                 ),
             ),
+            panel_radio_activa,
             lista_radios_ui,
         ],
     )
@@ -8114,7 +8208,24 @@ def main(page: ft.Page):
     lbl_volumen = ft.Text("100%", size=14, weight=ft.FontWeight.BOLD)
     segmentos_volumen = []
 
+    def alternar_mute(e=None):
+        nonlocal silenciado
+        silenciado = not silenciado
+        btn_mute_coche.icon = ft.Icons.VOLUME_OFF_ROUNDED if silenciado else ft.Icons.VOLUME_UP_ROUNDED
+        btn_mute_coche.icon_color = ft.Colors.WHITE if silenciado else "#81C8A0"
+        btn_mute_coche.bgcolor = ft.Colors.RED_700 if silenciado else ft.Colors.GREY_900
+        lbl_volumen.value = "MUTE" if silenciado else f"{int(ajustes['volumen'] * 100)}%"
+        _aplicar_ganancia(ganancia_fade)
+        page.update()
+
+    btn_mute_coche = ft.IconButton(
+        icon=ft.Icons.VOLUME_UP_ROUNDED, icon_size=34, icon_color="#81C8A0",
+        bgcolor=ft.Colors.GREY_900, tooltip="Silenciar / activar sonido", on_click=alternar_mute,
+    )
+
     def fijar_volumen(valor, guardar=True):
+        if silenciado and guardar:
+            alternar_mute()
         ajustes["volumen"] = round(max(0.0, min(1.0, valor)), 1)
         for i, seg in enumerate(segmentos_volumen):
             nivel = 10 - i
@@ -8127,7 +8238,7 @@ def main(page: ft.Page):
 
     for i in range(10):
         segmentos_volumen.append(ft.Container(
-            width=46, height=26, border_radius=6, bgcolor="#81C8A0", ink=True,
+            width=46, height=22, border_radius=6, bgcolor="#81C8A0", ink=True,
             on_click=lambda _, n=10 - i: fijar_volumen(n / 10),
         ))
 
@@ -8141,6 +8252,7 @@ def main(page: ft.Page):
             ft.IconButton(icon=ft.Icons.VOLUME_DOWN_ROUNDED, icon_size=32,
                           on_click=lambda _: fijar_volumen(ajustes["volumen"] - 0.1)),
             lbl_volumen,
+            btn_mute_coche,
         ],
     )
 
