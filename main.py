@@ -469,7 +469,7 @@ def main(page: ft.Page):
                 try:
                     slider_progreso.update()
                     lbl_tiempo.update()
-                    if tabs.selected_index == 7:
+                    if tabs.selected_index == 6:
                         slider_progreso_coche.max = slider_progreso.max
                         slider_progreso_coche.value = slider_progreso.value
                         lbl_tiempo_coche.value = lbl_tiempo.value
@@ -829,10 +829,11 @@ def main(page: ft.Page):
             actualizar_lista_cola_ui()
         if panel_caratula_abierto:
             actualizar_panel_caratula()
-        if tabs.selected_index == 7:
+        if tabs.selected_index == 6:
             actualizar_vista_coche()
 
-        actualizar_lista_ui()
+        if not pantalla_oculta:
+            actualizar_lista_ui()
 
         await asyncio.sleep(0.15)
         if mi_token != token_reproduccion:
@@ -865,9 +866,12 @@ def main(page: ft.Page):
                 if video_player:
                     configurar_modo_visual_video(False)
                     modo_video_yt = False
-                    # Solo la pista actual: con carpetas grandes, mandar toda la lista
-                    # al reproductor nativo bloqueaba la app y desincronizaba el índice
-                    await _cargar_en_video(ruta_completa)
+                    # Un tramo de 25 pistas (no la carpeta entera, que bloqueaba la app)
+                    tramo = None
+                    if not (transicion_activa or modo_aleatorio or cola_usuario or modo_repetir == "one"):
+                        despues = [i for i in _indices_activos() if i > indice_actual][:24]
+                        tramo = [ruta_completa] + [_ruta_media(canciones_locales[i]) for i in despues]
+                    await _cargar_en_video(ruta_completa, tramo)
                     if mi_token != token_reproduccion:
                         return
                     if pitch_porcentaje != 0.0: 
@@ -900,6 +904,24 @@ def main(page: ft.Page):
 
     async def toggle_play_pause(e):
         nonlocal esta_reproduciendo, pausado_por_usuario
+        if radio_actual_url:
+            motor = video_player or audio_player
+            pausado_por_usuario = esta_reproduciendo
+            try:
+                if esta_reproduciendo:
+                    await motor.pause()
+                else:
+                    await motor.play()
+            except Exception:
+                return
+            esta_reproduciendo = not esta_reproduciendo
+            icono = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED if esta_reproduciendo else ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+            btn_play_pause.icon = icono
+            btn_play_pause_coche.icon = icono
+            if not app_en_segundo_plano:
+                page.update()
+            await actualizar_notificacion_bloqueo()
+            return
         if not modo_video_yt and (indice_actual < 0 or indice_actual >= len(canciones_locales)):
             if canciones_locales:
                 pausado_por_usuario = False
@@ -2477,7 +2499,7 @@ def main(page: ft.Page):
                 try:
                     slider_progreso.update()
                     lbl_tiempo.update()
-                    if tabs.selected_index == 7:
+                    if tabs.selected_index == 6:
                         slider_progreso_coche.max = slider_progreso.max
                         slider_progreso_coche.value = slider_progreso.value
                         lbl_tiempo_coche.value = lbl_tiempo.value
@@ -2554,18 +2576,40 @@ def main(page: ft.Page):
         except (TypeError, AttributeError):
             pass  # versión de flet-video sin mpv_properties
 
-    # 2. Reemplaza la función _cargar_en_video (línea ~955) por la de main(50):
-    async def _cargar_en_video(recurso):
+    nativas = {}   # id(reproductor) -> pistas que tiene cargadas
+
+    async def _cargar_en_video(recurso, tramo=None):
+        """Carga una pista. Con "tramo" deja además las siguientes en el reproductor
+        de Android, que así avanza solo aunque el móvil esté bloqueado."""
         motor = video_player
         n_prev = len(motor.playlist or [])
+        cargadas = nativas.get(id(motor), [])
+
+        # Si ya está cargada (y lo que viene detrás coincide), basta con saltar
+        if tramo and recurso in cargadas and len(cargadas) == n_prev:
+            pos = cargadas.index(recurso)
+            if cargadas[pos:pos + len(tramo[:5])] == tramo[:5]:
+                await asyncio.wait_for(motor.jump_to(pos), timeout=4.0)
+                await asyncio.wait_for(motor.play(), timeout=4.0)
+                return
+
+        nativas.pop(id(motor), None)
         await motor.playlist_add(ftv.VideoMedia(resource=recurso))
         await asyncio.wait_for(motor.jump_to(n_prev), timeout=4.0)
         await asyncio.wait_for(motor.play(), timeout=4.0)
+        nuevas = [recurso]
+        for siguiente in (tramo or [])[1:]:
+            try:
+                await motor.playlist_add(ftv.VideoMedia(resource=siguiente))
+                nuevas.append(siguiente)
+            except Exception:
+                break
         for _ in range(n_prev):
             try:
                 await motor.playlist_remove(0)
             except Exception:
-                break
+                return
+        nativas[id(motor)] = nuevas
 
 
     def _crear_plato():
@@ -3524,7 +3568,7 @@ def main(page: ft.Page):
             actualizar_lista_cola_ui()
         if panel_caratula_abierto:
             actualizar_panel_caratula()
-        if tabs.selected_index == 7:
+        if tabs.selected_index == 6:
             actualizar_vista_coche()
         await actualizar_notificacion_bloqueo(titulo_custom=titulo)
         if not app_en_segundo_plano:
@@ -4285,10 +4329,10 @@ def main(page: ft.Page):
     lista_radios_ui = ft.GridView(
         expand=True,
         runs_count=3,
-        max_extent=130,
-        child_aspect_ratio=0.92,
-        spacing=10,
-        run_spacing=10,
+        max_extent=92,
+        child_aspect_ratio=0.76,
+        spacing=6,
+        run_spacing=6,
         padding=10,
     )
     
@@ -4346,7 +4390,8 @@ def main(page: ft.Page):
     dd_pais_radio = ft.Dropdown(
         label="País",
         value="ES",
-        width=155,
+        width=195,
+        menu_height=360,
         dense=True,
         text_size=13,
         border=ft.OutlineInputBorder(border_radius=10),
@@ -4367,6 +4412,36 @@ def main(page: ft.Page):
             ft.dropdown.Option("CL", "🇨🇱 Chile"),
             ft.dropdown.Option("BR", "🇧🇷 Brasil"),
             ft.dropdown.Option("JP", "🇯🇵 Japón"),
+            ft.dropdown.Option("AT", "🇦🇹 Austria"),
+            ft.dropdown.Option("IE", "🇮🇪 Irlanda"),
+            ft.dropdown.Option("SE", "🇸🇪 Suecia"),
+            ft.dropdown.Option("NO", "🇳🇴 Noruega"),
+            ft.dropdown.Option("DK", "🇩🇰 Dinamarca"),
+            ft.dropdown.Option("FI", "🇫🇮 Finlandia"),
+            ft.dropdown.Option("PL", "🇵🇱 Polonia"),
+            ft.dropdown.Option("GR", "🇬🇷 Grecia"),
+            ft.dropdown.Option("RO", "🇷🇴 Rumanía"),
+            ft.dropdown.Option("UA", "🇺🇦 Ucrania"),
+            ft.dropdown.Option("TR", "🇹🇷 Turquía"),
+            ft.dropdown.Option("AD", "🇦🇩 Andorra"),
+            ft.dropdown.Option("CA", "🇨🇦 Canadá"),
+            ft.dropdown.Option("CU", "🇨🇺 Cuba"),
+            ft.dropdown.Option("DO", "🇩🇴 R. Dominicana"),
+            ft.dropdown.Option("PR", "🇵🇷 Puerto Rico"),
+            ft.dropdown.Option("PE", "🇵🇪 Perú"),
+            ft.dropdown.Option("VE", "🇻🇪 Venezuela"),
+            ft.dropdown.Option("EC", "🇪🇨 Ecuador"),
+            ft.dropdown.Option("UY", "🇺🇾 Uruguay"),
+            ft.dropdown.Option("PY", "🇵🇾 Paraguay"),
+            ft.dropdown.Option("BO", "🇧🇴 Bolivia"),
+            ft.dropdown.Option("CR", "🇨🇷 Costa Rica"),
+            ft.dropdown.Option("PA", "🇵🇦 Panamá"),
+            ft.dropdown.Option("GT", "🇬🇹 Guatemala"),
+            ft.dropdown.Option("MA", "🇲🇦 Marruecos"),
+            ft.dropdown.Option("ZA", "🇿🇦 Sudáfrica"),
+            ft.dropdown.Option("IN", "🇮🇳 India"),
+            ft.dropdown.Option("KR", "🇰🇷 Corea del Sur"),
+            ft.dropdown.Option("AU", "🇦🇺 Australia"),
             ft.dropdown.Option("", "🌍 Global"),
         ],
         on_select=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, dd_categoria_radio.value),
@@ -4544,13 +4619,9 @@ def main(page: ft.Page):
                 continue
             es_activa = (tarjeta.data == radio_actual_url)
             es_fav = (tarjeta.data in radios_favoritas)
-            tarjeta.border = ft.Border.all(
-                2 if es_activa else 1,
-                "#81C8A0" if es_activa else ft.Colors.GREY_800,
-            )
-            tarjeta.bgcolor = "#81C8A0" if es_activa else ft.Colors.GREY_900
             col = tarjeta.content
             if isinstance(col, ft.Column) and col.controls:
+                col.controls[0].border = ft.Border.all(2, "#81C8A0" if es_activa else ft.Colors.TRANSPARENT)
                 stack_logo = col.controls[0].content
                 if isinstance(stack_logo, ft.Stack):
                     if len(stack_logo.controls) > 1:
@@ -4896,7 +4967,7 @@ def main(page: ft.Page):
         esta_reproduciendo = True
         btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
         btn_play_pause_coche.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
-        if tabs.selected_index == 7:
+        if tabs.selected_index == 6:
             actualizar_vista_coche()
         page.update()
 
@@ -5049,9 +5120,9 @@ def main(page: ft.Page):
                 es_activa = (stream == radio_actual_url)
                 es_fav = (stream in radios_favoritas)
                 icono_emisora = (
-                    ft.Image(src=favicon, width=54, height=54, fit=ft.BoxFit.CONTAIN, border_radius=10)
+                    ft.Image(src=favicon, width=68, height=68, fit=ft.BoxFit.CONTAIN, border_radius=12)
                     if favicon.startswith("http")
-                    else ft.Icon(ft.Icons.RADIO, size=40, color=ft.Colors.RED_400)
+                    else ft.Icon(ft.Icons.RADIO, size=52, color=ft.Colors.RED_400)
                 )
                 badge_sonando = ft.Container(
                     visible=es_activa,
@@ -5079,25 +5150,19 @@ def main(page: ft.Page):
                 items.append(
                     ft.Container(
                         data=stream,
-                        bgcolor="#81C8A0" if es_activa else ft.Colors.GREY_900,
-                        border=ft.Border.all(
-                            2 if es_activa else 1,
-                            "#81C8A0" if es_activa else ft.Colors.GREY_800,
-                        ),
                         border_radius=12,
-                        padding=8,
                         ink=True,
                         on_click=lambda e, n=nombre, u=stream: page.run_task(reproducir_radio, n, u),
                         content=ft.Column(
-                            alignment=ft.MainAxisAlignment.CENTER,
+                            alignment=ft.MainAxisAlignment.START,
                             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                            spacing=6,
+                            spacing=3,
                             controls=[
                                 ft.Container(
-                                    width=58,
-                                    height=58,
-                                    border_radius=10,
-                                    bgcolor=ft.Colors.BLACK_38,
+                                    width=72,
+                                    height=72,
+                                    border_radius=14,
+                                    border=ft.Border.all(2, "#81C8A0" if es_activa else ft.Colors.TRANSPARENT),
                                     alignment=ft.Alignment.CENTER,
                                     content=ft.Stack([
                                         ft.Container(alignment=ft.Alignment.CENTER, content=icono_emisora),
@@ -5329,31 +5394,6 @@ def main(page: ft.Page):
         lbl_estado_radio.value = "Radio detenida"
         page.update()
 
-    panel_radio_activa = ft.Container(
-        bgcolor=ft.Colors.GREY_900, border_radius=12, padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-        content=ft.Row(
-            alignment=ft.MainAxisAlignment.CENTER,
-            controls=[
-                ft.IconButton(icon=ft.Icons.SKIP_PREVIOUS_ROUNDED, tooltip="Favorita anterior",
-                              on_click=lambda e: page.run_task(anterior_cancion, None) if radio_actual_url else None),
-                ft.IconButton(icon=ft.Icons.STOP_CIRCLE_ROUNDED, icon_color=ft.Colors.RED_400, icon_size=34,
-                              tooltip="Parar radio", on_click=_parar_radio),
-                ft.IconButton(icon=ft.Icons.SKIP_NEXT_ROUNDED, tooltip="Favorita siguiente",
-                              on_click=lambda e: page.run_task(siguiente_cancion, None) if radio_actual_url else None),
-            ],
-        ),
-    )
-
-    # Añade este botón junto a btn_grabar_radio:
-    btn_parar_radio = ft.IconButton(
-        icon=ft.Icons.STOP_CIRCLE_ROUNDED,
-        icon_size=22,
-        icon_color=ft.Colors.RED_400,
-        tooltip="Detener radio",
-        on_click=_parar_radio,
-    )
-
-    # Y deja vista_radio así (sin panel_radio_activa):
     vista_radio = ft.Column(
         expand=True,
         controls=[
@@ -5374,7 +5414,6 @@ def main(page: ft.Page):
                                     tooltip="Buscar emisora",
                                     on_click=lambda e: page.run_task(cargar_radios, txt_buscar_radio.value, ""),
                                 ),
-                                btn_parar_radio,
                                 btn_grabar_radio,
                                 ft.IconButton(
                                     icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
@@ -8088,7 +8127,7 @@ def main(page: ft.Page):
         sw_coche.value = ajustes["coche_inicio"]
         fijar_volumen(ajustes["volumen"], guardar=False)
         if ajustes["coche_inicio"]:
-            tabs.selected_index = 7
+            tabs.selected_index = 6
             barra_reproductor.visible = False
             actualizar_vista_coche()
         page.update()
@@ -8328,6 +8367,110 @@ def main(page: ft.Page):
 
 
 
+    # ================= ASMR =================
+    CATEGORIAS_ASMR = {
+        "😴 Dormir": [
+            ("Para dormir rápido", "Suave y lento", "para dormir profundo", ft.Icons.BEDTIME_ROUNDED),
+            ("Atención personal", "Te cuidan antes de dormir", "atencion personal para dormir", ft.Icons.FAVORITE_ROUNDED),
+            ("Cuentos", "Historias en voz baja", "cuento para dormir susurrado", ft.Icons.AUTO_STORIES_ROUNDED),
+            ("Masaje", "Sonidos de masaje", "masaje relajante", ft.Icons.SELF_IMPROVEMENT_ROUNDED),
+        ],
+        "🤫 Voz": [
+            ("Susurros", "Voz muy suave", "susurros", ft.Icons.RECORD_VOICE_OVER_ROUNDED),
+            ("Palabras gatillo", "Repetición relajante", "palabras gatillo", ft.Icons.REPEAT_ROUNDED),
+            ("Soft spoken", "Hablado flojito", "voz suave soft spoken", ft.Icons.MIC_ROUNDED),
+            ("Inaudible", "Murmullos", "susurros inaudibles", ft.Icons.HEARING_ROUNDED),
+        ],
+        "✨ Sonidos": [
+            ("Tapping", "Golpecitos con uñas", "tapping sin hablar", ft.Icons.TOUCH_APP_ROUNDED),
+            ("Cepillado", "Brochas al micro", "brushing microfono sin hablar", ft.Icons.BRUSH_ROUNDED),
+            ("Teclado", "Teclas mecánicas", "teclado mecanico sin hablar", ft.Icons.KEYBOARD_ROUNDED),
+            ("Slime y texturas", "Crujidos y cremas", "slime texturas sin hablar", ft.Icons.BUBBLE_CHART_ROUNDED),
+            ("Comiendo", "Mukbang", "mukbang comiendo", ft.Icons.RESTAURANT_ROUNDED),
+            ("Orejas", "Limpieza binaural", "limpieza de oidos binaural", ft.Icons.HEADPHONES_ROUNDED),
+        ],
+        "🎭 Roleplay": [
+            ("Peluquería", "Corte y lavado", "roleplay peluqueria", ft.Icons.CONTENT_CUT_ROUNDED),
+            ("Spa facial", "Limpieza de cara", "roleplay spa facial", ft.Icons.SPA_ROUNDED),
+            ("Revisión médica", "Consulta tranquila", "roleplay doctor", ft.Icons.MEDICAL_SERVICES_ROUNDED),
+            ("Biblioteca", "Libros y susurros", "roleplay biblioteca", ft.Icons.MENU_BOOK_ROUNDED),
+        ],
+        "🌧 Ambiente": [
+            ("Lluvia", "En la ventana", "lluvia sonidos", ft.Icons.WATER_DROP_ROUNDED),
+            ("Chimenea", "Fuego crepitando", "chimenea fuego sonidos", ft.Icons.LOCAL_FIRE_DEPARTMENT_ROUNDED),
+            ("Bosque", "Pájaros y río", "bosque rio sonidos", ft.Icons.FOREST_ROUNDED),
+            ("Mar", "Olas suaves", "olas del mar sonidos", ft.Icons.WAVES_ROUNDED),
+        ],
+        "📚 Concentrarse": [
+            ("Estudiar", "Sin voz", "para estudiar sin hablar", ft.Icons.SCHOOL_ROUNDED),
+            ("Escritura", "Lápiz y papel", "escritura lapiz papel sin hablar", ft.Icons.EDIT_ROUNDED),
+            ("Páginas", "Pasar hojas", "pasar paginas sin hablar", ft.Icons.IMPORT_CONTACTS_ROUNDED),
+        ],
+    }
+    categoria_asmr = next(iter(CATEGORIAS_ASMR))
+    sw_asmr_es = ft.Switch(label="En español", value=True, active_color="#81C8A0")
+    fila_categorias_asmr = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6)
+    rejilla_asmr = ft.GridView(expand=True, max_extent=190, child_aspect_ratio=1.35,
+                               spacing=8, run_spacing=8, padding=10)
+
+    def _buscar_asmr(consulta):
+        # Solo vídeos largos (10 min a 10 h)
+        return [(_url_de_entrada(x, "watch?v="), f"{x.get('title') or 'ASMR'} ({int(x['duration'] // 60)} min)")
+                for x in _extraer_yt(f"ytsearch25:{consulta}", 25)
+                if 600 <= (x.get("duration") or 0) <= 36000]
+
+    async def _poner_asmr(nombre, terminos):
+        consulta = f"asmr {terminos}" + (" español" if sw_asmr_es.value else "")
+        await _lanzar_cola(lambda: _buscar_asmr(consulta), f"ASMR {nombre}")
+
+    def _tarjeta_asmr(nombre, detalle, terminos, icono):
+        return ft.Container(
+            bgcolor=ft.Colors.GREY_900, border_radius=14, padding=10, ink=True,
+            on_click=lambda e: page.run_task(_poner_asmr, nombre, terminos),
+            content=ft.Column(spacing=2, alignment=ft.MainAxisAlignment.CENTER, controls=[
+                ft.Icon(icono, size=30, color="#81C8A0"),
+                ft.Text(nombre, size=13, weight=ft.FontWeight.BOLD, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                ft.Text(detalle, size=11, color=ft.Colors.GREY_400, max_lines=2),
+            ]),
+        )
+
+    def _pintar_asmr():
+        fila_categorias_asmr.controls = [
+            ft.Container(
+                padding=ft.Padding.symmetric(horizontal=12, vertical=8), border_radius=18, ink=True,
+                bgcolor="#81C8A0" if c == categoria_asmr else ft.Colors.GREY_900,
+                on_click=lambda e, c=c: _elegir_categoria_asmr(c),
+                content=ft.Text(c, size=13, color=ft.Colors.BLACK if c == categoria_asmr else ft.Colors.WHITE),
+            )
+            for c in CATEGORIAS_ASMR
+        ]
+        rejilla_asmr.controls = [_tarjeta_asmr(*t) for t in CATEGORIAS_ASMR[categoria_asmr]]
+
+    def _elegir_categoria_asmr(c):
+        nonlocal categoria_asmr
+        categoria_asmr = c
+        _pintar_asmr()
+        page.update()
+
+    def _asmr_sorpresa(e=None):
+        nombre, _, terminos, _ = random.choice(CATEGORIAS_ASMR[categoria_asmr])
+        page.run_task(_poner_asmr, nombre, terminos)
+
+    _pintar_asmr()
+    vista_asmr = ft.Column(expand=True, spacing=4, controls=[
+        ft.Container(
+            padding=ft.Padding.only(left=10, right=10, top=8),
+            content=ft.Column(spacing=6, controls=[
+                ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
+                    sw_asmr_es,
+                    ft.TextButton("Sorpréndeme", icon=ft.Icons.CASINO_ROUNDED, on_click=_asmr_sorpresa),
+                ]),
+                fila_categorias_asmr,
+            ]),
+        ),
+        rejilla_asmr,
+    ])
+
     logo_ar_player = ft.Container(
         padding=ft.Padding.symmetric(horizontal=6, vertical=2),
         margin=ft.Margin.only(right=10, left=4),
@@ -8374,16 +8517,16 @@ def main(page: ft.Page):
 
     def al_cambiar_pestana(e):
         idx = e.control.selected_index
-        barra_reproductor.visible = (idx != 7)
+        barra_reproductor.visible = (idx != 6)
         if idx == 0:
             generar_sugerencias_historial()
-        elif idx == 7:
+        elif idx == 6:
             actualizar_vista_coche()
         page.update()
 
     tabs = ft.Tabs(
         selected_index=0,
-        length=9,
+        length=10,
         expand=True,
         on_change=al_cambiar_pestana,
         content=ft.Column(
@@ -8402,15 +8545,16 @@ def main(page: ft.Page):
                                 ft.Tab(label="Radio", icon=ft.Icons.RADIO),
                                 ft.Tab(label="Descargar", icon=ft.Icons.CLOUD_DOWNLOAD),
                                 ft.Tab(label="Spotify", icon=ft.Icons.ALBUM),
-                                ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
                                 ft.Tab(
                                     label="Coche",
                                     icon=ft.Icon(ft.Icons.DIRECTIONS_CAR_ROUNDED, color="#81C8A0"),
                                 ),
+                                ft.Tab(label="ASMR", icon=ft.Icons.SPA_ROUNDED),
                                 ft.Tab(
                                     label="Opciones",
                                     icon=ft.Icon(ft.Icons.HARDWARE_ROUNDED, color=ft.Colors.CYAN_300),
                                 ),
+                                ft.Tab(label="Historial", icon=ft.Icons.HISTORY),
                             ],
                         ),
                         logo_ar_player,
@@ -8426,9 +8570,10 @@ def main(page: ft.Page):
                         vista_radio,
                         vista_descargador,
                         vista_spotify,
-                        vista_historial,
                         vista_coche,
+                        vista_asmr,
                         vista_opciones,
+                        vista_historial,
                     ],
                 ),
             ],
