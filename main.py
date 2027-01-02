@@ -613,11 +613,14 @@ def main(page: ft.Page):
     audio_reserva = fta.Audio(
         autoplay=False,
         release_mode=fta.ReleaseMode.STOP,
-        context=fta.AudioContext(focus=fta.AudioFocus.GAIN, respect_silence=False),
+        context=fta.AudioContext(respect_silence=False),
         on_position_change=on_position_changed if audio_player else None,
         on_duration_change=on_duration_changed if audio_player else None,
         on_state_change=on_state_changed if audio_player else None,
     )
+
+
+
 
     page.services.append(audio_reserva) if hasattr(page, "services") else page.overlay.append(audio_reserva)
     saliente = None          # reproductor de la canción que se está yendo
@@ -2444,8 +2447,23 @@ def main(page: ft.Page):
             and pos_ms < 1500
         ):
             ignorar_estados_hasta = time.monotonic() + 3.0
+            if not modo_video_yt and not (modo_aleatorio or modo_repetir == "one" or cola_usuario or solo_gustan or lista_activa):
+                activos = _indices_activos()
+                despues = [i for i in activos if i > indice_actual]
+                if despues:
+                    indice_actual = despues[0]
+                    nombre_sig = canciones_locales[indice_actual]
+                    lbl_cancion_actual.value = os.path.splitext(nombre_sig)[0]
+                    slider_progreso.value = 0
+                    slider_progreso.max = 100
+                    registrar_en_historial(lbl_cancion_actual.value, "local", os.path.join(ruta_actual, nombre_sig))
+                    page.run_task(actualizar_notificacion_bloqueo)
+                    if not app_en_segundo_plano:
+                        actualizar_lista_ui()
+                    return
             page.run_task(siguiente_cancion, None, True)
             return
+
 
 
 
@@ -2579,14 +2597,11 @@ def main(page: ft.Page):
     nativas = {}   # id(reproductor) -> pistas que tiene cargadas
 
     async def _cargar_en_video(recurso, tramo=None):
-        """Carga una pista. Con "tramo" deja además las siguientes en el reproductor
-        de Android, que así avanza solo aunque el móvil esté bloqueado."""
+        """Carga una pista (y las siguientes si hay tramo) de forma segura en Android."""
         motor = video_player
-        n_prev = len(motor.playlist or [])
         cargadas = nativas.get(id(motor), [])
 
-        # Si ya está cargada (y lo que viene detrás coincide), basta con saltar
-        if tramo and recurso in cargadas and len(cargadas) == n_prev:
+        if tramo and recurso in cargadas and len(cargadas) == len(motor.playlist or []):
             pos = cargadas.index(recurso)
             if cargadas[pos:pos + len(tramo[:5])] == tramo[:5]:
                 await asyncio.wait_for(motor.jump_to(pos), timeout=4.0)
@@ -2594,22 +2609,18 @@ def main(page: ft.Page):
                 return
 
         nativas.pop(id(motor), None)
-        await motor.playlist_add(ftv.VideoMedia(resource=recurso))
-        await asyncio.wait_for(motor.jump_to(n_prev), timeout=4.0)
-        await asyncio.wait_for(motor.play(), timeout=4.0)
-        nuevas = [recurso]
+        lista_medias = [ftv.VideoMedia(resource=recurso)]
         for siguiente in (tramo or [])[1:]:
-            try:
-                await motor.playlist_add(ftv.VideoMedia(resource=siguiente))
-                nuevas.append(siguiente)
-            except Exception:
-                break
-        for _ in range(n_prev):
-            try:
-                await motor.playlist_remove(0)
-            except Exception:
-                return
-        nativas[id(motor)] = nuevas
+            lista_medias.append(ftv.VideoMedia(resource=siguiente))
+
+        motor.playlist = lista_medias
+        if not app_en_segundo_plano:
+            motor.update()
+        await asyncio.sleep(0.08)
+        await asyncio.wait_for(motor.jump_to(0), timeout=4.0)
+        await asyncio.wait_for(motor.play(), timeout=4.0)
+        nativas[id(motor)] = [recurso] + list((tramo or [])[1:])
+
 
 
     def _crear_plato():
@@ -9483,17 +9494,18 @@ def main(page: ft.Page):
             return
         try:
             ruta_silencio = await asyncio.to_thread(_crear_wav_silencio_sensor)
+        # REEMPLAZA ESTE BLOQUE EN _vigilar_desconexion_bluetooth():
             try:
                 ctx_sensor = fta.AudioContext(
-                    focus=fta.AudioFocus.GAIN,
                     respect_silence=False,
                     stay_awake=True,
                 )
             except TypeError:
                 ctx_sensor = fta.AudioContext(
-                    focus=fta.AudioFocus.GAIN,
                     respect_silence=False,
                 )
+
+
 
             _sensor_bt_audio = fta.Audio(
                 src=ruta_silencio,
