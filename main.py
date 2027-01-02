@@ -1369,9 +1369,13 @@ def main(page: ft.Page):
         page.update()
 
     def cambiar_apagado(e=None):
-        nonlocal minutos_apagado, tarea_apagado
         ops = [0, 15, 30, 60]
-        minutos_apagado = ops[(ops.index(minutos_apagado) + 1) % len(ops)]
+        actual = ops.index(minutos_apagado) if minutos_apagado in ops else 0
+        poner_apagado(ops[(actual + 1) % len(ops)])
+
+    def poner_apagado(minutos):
+        nonlocal minutos_apagado, tarea_apagado
+        minutos_apagado = minutos
         if tarea_apagado:
             tarea_apagado.cancel()
             tarea_apagado = None
@@ -3272,6 +3276,12 @@ def main(page: ft.Page):
         if url_objetivo in descargas_en_curso_yt:
             return await descargas_en_curso_yt[url_objetivo]
 
+        # Vídeos de más de 15 min (ASMR, sesiones): se escuchan en directo, sin descargarlos
+        if url_objetivo not in cache_streams_yt:
+            dato = await asyncio.to_thread(_resolver_directo, url_objetivo)
+            if dato and dato[3] > 900_000:
+                return _url_local(url_objetivo), dato[2], dato[3]
+
         tarea = asyncio.create_task(asyncio.to_thread(_descargar_a_cache_sync, url_objetivo))
         descargas_en_curso_yt[url_objetivo] = tarea
         try:
@@ -3293,32 +3303,56 @@ def main(page: ft.Page):
     cerrojos_yt = {}             # evita resolver dos veces a la vez la misma canción
     ydl_por_hilo = threading.local()
 
+    ultimo_error_yt = [""]
+
+    def _enlace_responde(enlace, cabeceras):
+        """YouTube a veces entrega enlaces que luego rechaza (403): se comprueba antes."""
+        cab = dict(cabeceras)
+        cab["Range"] = "bytes=0-1"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(enlace, headers=cab), timeout=8) as r:
+                return r.status in (200, 206)
+        except Exception as ex:
+            ultimo_error_yt[0] = str(ex)
+            return False
+
     def _resolver_directo(url):
         with cerrojos_yt.setdefault(url, threading.Lock()):
             dato = urls_directas.get(url)
             if dato and time.monotonic() < dato[4]:
                 return dato
-            ydl = getattr(ydl_por_hilo, "ydl", None)
-            if ydl is None:      # reutilizarlo ahorra preparar el extractor en cada canción
-                ydl = ydl_por_hilo.ydl = yt_dlp.YoutubeDL({
-                    "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]",
-                    "quiet": True, "no_warnings": True, "noplaylist": True,
-                    "socket_timeout": 10, "logger": _LoggerSilencioso(),
-                    "extractor_args": {"youtube": {"skip": ["hls", "dash", "translated_subs"]}},
-                })
+            if not hasattr(ydl_por_hilo, "ydls"):
+                ydl_por_hilo.ydls = {}
             busqueda = url
             if url.startswith("ytsearch"):
                 busqueda = "ytsearch1:" + url.split(":", 1)[1] + " audio"
-            conocida = ids_yt.get(url)
-            for consulta in ([conocida, busqueda] if conocida else [busqueda]):
+            consulta = ids_yt.get(url) or busqueda
+            # Cada "cliente" de YouTube falla en vídeos distintos: se prueban en orden
+            for cliente in (None, "android_vr", "ios", "android", "tv", "web_safari"):
+                ydl = ydl_por_hilo.ydls.get(cliente)
+                if ydl is None:
+                    extractor = {"skip": ["hls", "dash", "translated_subs"]}
+                    if cliente:
+                        extractor["player_client"] = [cliente]
+                    ydl = ydl_por_hilo.ydls[cliente] = yt_dlp.YoutubeDL({
+                        "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/18/best[protocol^=http]",
+                        "quiet": True, "no_warnings": True, "noplaylist": True,
+                        "socket_timeout": 10, "logger": _LoggerSilencioso(),
+                        "extractor_args": {"youtube": extractor},
+                    })
                 try:
                     info = ydl.extract_info(consulta, download=False)
                     if "entries" in info:
                         info = next(x for x in info["entries"] if x)
-                    dato = (info["url"], dict(info.get("http_headers") or {}), info.get("title", ""),
-                            int((info.get("duration") or 0) * 1000), time.monotonic() + 3600)
-                except Exception:
+                    enlace = info["url"]
+                    cabeceras = dict(info.get("http_headers") or {})
+                except Exception as ex:
+                    ultimo_error_yt[0] = re.sub(r"\x1b?\[[0-9;]*m", "", str(ex))
                     continue
+                if not _enlace_responde(enlace, cabeceras):
+                    continue
+                dato = (enlace, cabeceras, info.get("title", ""),
+                        int((info.get("duration") or 0) * 1000), time.monotonic() + 3600)
                 urls_directas[url] = dato
                 if url.startswith("ytsearch") and info.get("webpage_url"):
                     ids_yt[url] = info["webpage_url"]
@@ -3387,28 +3421,60 @@ def main(page: ft.Page):
                         else:
                             self.send_error(404)
                         return
-                    dato = urls_directas.get(urllib.parse.unquote(self.path[3:]))
+                    self._enviar_remoto(urllib.parse.unquote(self.path[3:]))
+
+                def _enviar_remoto(self, clave):
+                    # YouTube frena o corta las descargas grandes: se pide de 1 MB en 1 MB
+                    dato = urls_directas.get(clave)
                     if not dato:
                         self.send_error(404)
                         return
-                    cab = dict(dato[1])
-                    if self.headers.get("Range"):
-                        cab["Range"] = self.headers["Range"]
+                    rango = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+                    pos = int(rango[1]) if rango else 0
+                    ultimo = int(rango[2]) if rango and rango[2] else None
+                    enviado_cabecera, fallos = False, 0
                     try:
-                        with urllib.request.urlopen(urllib.request.Request(dato[0], headers=cab), timeout=20) as r:
-                            self.send_response(r.status)
-                            for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                                if r.headers.get(h):
-                                    self.send_header(h, r.headers[h])
-                            self.send_header("Access-Control-Allow-Origin", "*")
-                            self.end_headers()
-                            while True:
-                                trozo = r.read(32768)
-                                if not trozo:
+                        while ultimo is None or pos <= ultimo:
+                            fin = pos + 1048575
+                            if ultimo is not None:
+                                fin = min(fin, ultimo)
+                            cab = dict(dato[1])
+                            cab["Range"] = f"bytes={pos}-{fin}"
+                            try:
+                                with urllib.request.urlopen(urllib.request.Request(dato[0], headers=cab), timeout=20) as r:
+                                    datos = r.read(1048576)
+                                    contenido = r.headers.get("Content-Range") or ""
+                                    tipo = r.headers.get("Content-Type") or "audio/mp4"
+                            except Exception:
+                                fallos += 1
+                                if fallos > 3:
                                     break
-                                self.wfile.write(trozo)
-                    except Exception:
-                        pass  # el reproductor cerró la conexión o caducó el enlace
+                                urls_directas.pop(clave, None)   # enlace caducado: pedir otro
+                                dato = _resolver_directo(clave)
+                                if not dato:
+                                    break
+                                continue
+                            fallos = 0
+                            if not datos or "/" not in contenido:
+                                break
+                            if not enviado_cabecera:
+                                total = int(contenido.rsplit("/", 1)[1])
+                                ultimo = total - 1 if ultimo is None else min(ultimo, total - 1)
+                                self.send_response(206 if rango else 200)
+                                self.send_header("Content-Type", tipo)
+                                self.send_header("Content-Length", str(ultimo - pos + 1))
+                                self.send_header("Accept-Ranges", "bytes")
+                                if rango:
+                                    self.send_header("Content-Range", f"bytes {pos}-{ultimo}/{total}")
+                                self.send_header("Access-Control-Allow-Origin", "*")
+                                self.end_headers()
+                                enviado_cabecera = True
+                            self.wfile.write(datos)
+                            pos += len(datos)
+                        if not enviado_cabecera:
+                            self.send_error(502)
+                    except OSError:
+                        pass  # el reproductor cerró la conexión
 
             proxy_directo = ThreadingHTTPServer(("127.0.0.1", 0), _Puente)
             proxy_directo.daemon_threads = True
@@ -3612,6 +3678,7 @@ def main(page: ft.Page):
             else:
                 lbl_cancion_actual.value = "Error al reproducir"
                 status_busqueda.value = f"Error: {motivo[:65]}"
+                _aviso(f"No se pudo reproducir: {motivo[:160]}")
                 page.update()
 
         try:
@@ -3622,7 +3689,7 @@ def main(page: ft.Page):
                 return
 
             if not stream_url:
-                await _saltar_si_falla("No se pudo obtener el audio.")
+                await _saltar_si_falla(ultimo_error_yt[0] or "No se pudo obtener el audio.")
                 return
 
             # Si es una búsqueda de "Para ti", conservar el título limpio de la canción en vez del título sucio de YouTube
@@ -5057,6 +5124,40 @@ def main(page: ft.Page):
 
     peticion_radios = [0]
 
+    def _icono_web(url):
+        """En el navegador muchas webs bloquean su logo (CORS): lo baja la app y lo sirve ella."""
+        if not url.startswith("http"):
+            return ""
+        carpeta = os.path.join(raiz_assets, ".favicons")
+        base = hashlib.md5(url.encode()).hexdigest()
+        try:
+            os.makedirs(carpeta, exist_ok=True)
+            for ext in (".png", ".jpg", ".gif", ".webp", ".ico", ".svg"):
+                if os.path.isfile(os.path.join(carpeta, base + ext)):
+                    return f"/.favicons/{base}{ext}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4, context=ssl.create_default_context()) as resp:
+                datos = resp.read(600_000)
+            if datos.startswith(b"\x89PNG"):
+                ext = ".png"
+            elif datos.startswith(b"\xff\xd8"):
+                ext = ".jpg"
+            elif datos.startswith(b"GIF8"):
+                ext = ".gif"
+            elif datos[8:12] == b"WEBP":
+                ext = ".webp"
+            elif datos.startswith(b"\x00\x00\x01\x00"):
+                ext = ".ico"
+            elif b"<svg" in datos[:1000]:
+                ext = ".svg"
+            else:
+                return ""  # no es una imagen (página de error, etc.)
+            with open(os.path.join(carpeta, base + ext), "wb") as fh:
+                fh.write(datos)
+            return f"/.favicons/{base}{ext}"
+        except Exception:
+            return ""
+
     async def cargar_radios(filtro="", categoria=""):
         peticion_radios[0] += 1
         mi_peticion = peticion_radios[0]
@@ -5118,6 +5219,13 @@ def main(page: ft.Page):
 
         try:
             emisoras = await asyncio.to_thread(_fetch_radios)
+            iconos_web = {}
+            if page.web:
+                def _bajar_iconos():
+                    urls = list({(st.get("favicon") or "").strip() for st in emisoras})
+                    with ThreadPoolExecutor(max_workers=12) as pool:
+                        return dict(zip(urls, pool.map(_icono_web, urls)))
+                iconos_web = await asyncio.to_thread(_bajar_iconos)
             if mi_peticion != peticion_radios[0]:
                 return  # ya se ha pedido otra búsqueda
             items = []
@@ -5130,9 +5238,10 @@ def main(page: ft.Page):
 
                 es_activa = (stream == radio_actual_url)
                 es_fav = (stream in radios_favoritas)
+                src_icono = iconos_web.get(favicon, "") if page.web else favicon
                 icono_emisora = (
-                    ft.Image(src=favicon, width=68, height=68, fit=ft.BoxFit.CONTAIN, border_radius=12)
-                    if favicon.startswith("http")
+                    ft.Image(src=src_icono, width=68, height=68, fit=ft.BoxFit.CONTAIN, border_radius=12)
+                    if src_icono
                     else ft.Icon(ft.Icons.RADIO, size=52, color=ft.Colors.RED_400)
                 )
                 badge_sonando = ft.Container(
@@ -8418,21 +8527,66 @@ def main(page: ft.Page):
             ("Páginas", "Pasar hojas", "pasar paginas sin hablar", ft.Icons.IMPORT_CONTACTS_ROUNDED),
         ],
     }
+    CREADORES_ASMR = [
+        "Gibi ASMR", "Gentle Whispering", "ASMR Darling", "ASMR Glow",
+        "ASMR Zeitgeist", "Latte ASMR", "WhispersRed", "FrivolousFox",
+        "Goodnight Moon", "PPOMO", "TingTing ASMR", "SAS ASMR",
+        "Jane ASMR", "Zach Choi", "HunniBee", "ASMR Bakery",
+        "Karuna Satori", "Moonlight Cottage", "The French Whisperer", "Ephemeral Rift",
+        "MassageASMR", "ASMRrequests", "Heather Feather", "Cosmic Tingles",
+        "TheWaterwhispers", "Articulate Design", "Made In France ASMR", "Matty Tingles",
+        "Jocie B ASMR", "Slight Sounds", "ASMR Twix", "Scottish Murmurs",
+        "Chynaunique", "ASMR Magic", "Diddly ASMR", "Bluewhisper",
+        "Lune Innate", "Pelagea ASMR", "Tirar a Deguello", "Fred's Voice ASMR",
+        "Coromo Sara", "Miniyu ASMR", "Edafoxx", "Seafoam Kitten",
+        "Creative Calm", "Love ASMR", "ASMR with Sasha", "Susurros del Surr",
+        "Sleepy Tingles", "ASMR Shanny",
+    ]
+    # Los creadores publican sobre todo en inglés: término de búsqueda por categoría
+    TERMINOS_EN = {
+        "Para dormir rápido": "sleep", "Atención personal": "personal attention", "Cuentos": "bedtime story",
+        "Masaje": "massage", "Susurros": "whisper", "Palabras gatillo": "trigger words",
+        "Soft spoken": "soft spoken", "Inaudible": "inaudible", "Tapping": "tapping", "Cepillado": "brushing",
+        "Teclado": "keyboard", "Slime y texturas": "slime", "Comiendo": "eating", "Orejas": "ear cleaning",
+        "Peluquería": "haircut roleplay", "Spa facial": "spa facial", "Revisión médica": "doctor roleplay",
+        "Biblioteca": "library roleplay", "Lluvia": "rain", "Chimenea": "fireplace", "Bosque": "forest",
+        "Mar": "ocean", "Estudiar": "study", "Escritura": "writing", "Páginas": "page turning",
+    }
     categoria_asmr = next(iter(CATEGORIAS_ASMR))
-    sw_asmr_es = ft.Switch(label="En español", value=True, active_color="#81C8A0")
+    modo_asmr = "categorias"   # o "creadores"
+    creador_asmr = None
+    fila_modo_asmr = ft.Row(spacing=6)
+    fila_creador_asmr = ft.Row(spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)
     fila_categorias_asmr = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6)
+    fila_apagado_asmr = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=6)
     rejilla_asmr = ft.GridView(expand=True, max_extent=190, child_aspect_ratio=1.35,
                                spacing=8, run_spacing=8, padding=10)
+    txt_creador_asmr = ft.TextField(hint_text="Buscar creador...", height=40, text_size=13,
+                                    border=ft.OutlineInputBorder(border_radius=10))
 
-    def _buscar_asmr(consulta):
-        # Solo vídeos largos (10 min a 10 h)
+    def _normalizar(texto):
+        return re.sub(r"[^a-z0-9]", "", (texto or "").lower())
+
+    def _buscar_asmr(consulta, creador=None):
+        # Solo vídeos largos (10 min a 10 h) y, si hay creador, solo de su canal
+        clave = _normalizar(creador)
+        cortas = _normalizar(re.sub(r"(?i)asmr", "", creador or ""))
+        if len(cortas) >= 6:
+            clave = cortas
+        cuantos = 50 if creador else 25
         return [(_url_de_entrada(x, "watch?v="), f"{x.get('title') or 'ASMR'} ({int(x['duration'] // 60)} min)")
-                for x in _extraer_yt(f"ytsearch25:{consulta}", 25)
-                if 600 <= (x.get("duration") or 0) <= 36000]
+                for x in _extraer_yt(f"ytsearch{cuantos}:{consulta}", cuantos)
+                if 600 <= (x.get("duration") or 0) <= 36000
+                and (not creador or clave in _normalizar(x.get("channel") or x.get("uploader")))]
 
     async def _poner_asmr(nombre, terminos):
-        consulta = f"asmr {terminos}" + (" español" if sw_asmr_es.value else "")
-        await _lanzar_cola(lambda: _buscar_asmr(consulta), f"ASMR {nombre}")
+        creador = creador_asmr if modo_asmr == "creadores" else None
+        if creador:
+            consulta = f"{creador} asmr {TERMINOS_EN.get(nombre, '')}"
+            nombre = f"{creador} · {nombre}"
+        else:
+            consulta = f"asmr {terminos}"
+        await _lanzar_cola(lambda: _buscar_asmr(consulta, creador), f"ASMR {nombre}")
 
     def _tarjeta_asmr(nombre, detalle, terminos, icono):
         return ft.Container(
@@ -8445,37 +8599,166 @@ def main(page: ft.Page):
             ]),
         )
 
+    ruta_fotos_asmr = os.path.join(raiz_assets, ".fotos_asmr.json")
+    try:
+        with open(ruta_fotos_asmr, encoding="utf-8") as fh:
+            fotos_asmr = dict(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        fotos_asmr = {}
+    cargando_fotos = False
+    huecos_foto = {}   # creador -> contenedor redondo de su tarjeta
+
+    def _imagen_creador(nombre):
+        rel = fotos_asmr.get(nombre)
+        if rel and os.path.isfile(os.path.join(raiz_assets, rel.lstrip("/"))):
+            src = rel if page.web else os.path.join(raiz_assets, rel.lstrip("/"))
+            return ft.Image(src=src, width=84, height=84, fit=ft.BoxFit.COVER, border_radius=42)
+        return ft.Container(
+            width=84, height=84, border_radius=42, bgcolor="#81C8A0", alignment=ft.Alignment.CENTER,
+            content=ft.Text(nombre[0], size=30, weight=ft.FontWeight.BOLD, color=ft.Colors.BLACK))
+
+    def _buscar_foto(nombre):
+        """Foto de perfil del canal en YouTube; se guarda para no volver a bajarla."""
+        url = ("https://www.youtube.com/results?search_query="
+               + urllib.parse.quote(f"{nombre} asmr") + "&sp=EgIQAg%3D%3D")
+        clave = _normalizar(re.sub(r"(?i)asmr", "", nombre))
+        try:
+            for canal in _extraer_yt(url, 3):
+                titulo = _normalizar(canal.get("title") or canal.get("channel"))
+                miniaturas = canal.get("thumbnails") or []
+                if clave in titulo and miniaturas:
+                    enlace = miniaturas[-1].get("url") or ""
+                    if enlace.startswith("//"):
+                        enlace = "https:" + enlace
+                    return _icono_web(enlace)
+        except Exception:
+            pass
+        return ""
+
+    async def _cargar_fotos():
+        nonlocal cargando_fotos
+        turno = asyncio.Semaphore(4)
+
+        async def _una(nombre):
+            async with turno:
+                rel = await asyncio.to_thread(_buscar_foto, nombre)
+            if rel:
+                fotos_asmr[nombre] = rel
+                if nombre in huecos_foto:
+                    huecos_foto[nombre].content = _imagen_creador(nombre)
+                    page.update()
+
+        try:
+            await asyncio.gather(*[_una(c) for c in CREADORES_ASMR if c not in fotos_asmr])
+            with open(ruta_fotos_asmr, "w", encoding="utf-8") as fh:
+                json.dump(fotos_asmr, fh)
+        except OSError:
+            pass
+        finally:
+            cargando_fotos = False
+
+    def _tarjeta_creador(nombre):
+        hueco = huecos_foto[nombre] = ft.Container(width=84, height=84, content=_imagen_creador(nombre))
+        return ft.Container(
+            border_radius=12, ink=True,
+            on_click=lambda e: _elegir_creador(nombre),
+            content=ft.Column(spacing=4, horizontal_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                hueco,
+                ft.Text(nombre, size=11, text_align=ft.TextAlign.CENTER, max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS),
+            ]),
+        )
+
+    def _pastilla(texto, activa, accion):
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8), border_radius=18, ink=True,
+            bgcolor="#81C8A0" if activa else ft.Colors.GREY_900, on_click=accion,
+            content=ft.Text(texto, size=13, color=ft.Colors.BLACK if activa else ft.Colors.WHITE),
+        )
+
     def _pintar_asmr():
+        en_lista = modo_asmr == "creadores" and not creador_asmr
+        fila_modo_asmr.controls = [
+            _pastilla("Por categoría", modo_asmr == "categorias", lambda e: _elegir_modo_asmr("categorias")),
+            _pastilla("50 creadores", modo_asmr == "creadores", lambda e: _elegir_modo_asmr("creadores")),
+        ]
+        txt_creador_asmr.visible = en_lista
+        fila_creador_asmr.visible = modo_asmr == "creadores" and bool(creador_asmr)
+        fila_creador_asmr.controls = [
+            ft.IconButton(ft.Icons.ARROW_BACK_ROUNDED, tooltip="Volver a creadores",
+                          on_click=lambda e: _elegir_creador(None)),
+            ft.Text(creador_asmr or "", size=16, weight=ft.FontWeight.BOLD),
+        ]
+        fila_categorias_asmr.visible = not en_lista
         fila_categorias_asmr.controls = [
-            ft.Container(
-                padding=ft.Padding.symmetric(horizontal=12, vertical=8), border_radius=18, ink=True,
-                bgcolor="#81C8A0" if c == categoria_asmr else ft.Colors.GREY_900,
-                on_click=lambda e, c=c: _elegir_categoria_asmr(c),
-                content=ft.Text(c, size=13, color=ft.Colors.BLACK if c == categoria_asmr else ft.Colors.WHITE),
-            )
+            _pastilla(c, c == categoria_asmr, lambda e, c=c: _elegir_categoria_asmr(c))
             for c in CATEGORIAS_ASMR
         ]
-        rejilla_asmr.controls = [_tarjeta_asmr(*t) for t in CATEGORIAS_ASMR[categoria_asmr]]
+        fila_apagado_asmr.controls = [ft.Icon(ft.Icons.TIMER_OUTLINED, size=20, color="#81C8A0")] + [
+            _pastilla(f"{m} min" if m else "No", m == minutos_apagado, lambda e, m=m: _apagado_asmr(m))
+            for m in (0, 15, 30, 45, 60, 90)
+        ]
+        if en_lista:
+            filtro = _normalizar(txt_creador_asmr.value)
+            rejilla_asmr.child_aspect_ratio = 0.78
+            rejilla_asmr.max_extent = 100
+            rejilla_asmr.controls = [_tarjeta_creador(c) for c in CREADORES_ASMR if filtro in _normalizar(c)]
+        else:
+            rejilla_asmr.child_aspect_ratio = 1.35
+            rejilla_asmr.max_extent = 190
+            rejilla_asmr.controls = [_tarjeta_asmr(*t) for t in CATEGORIAS_ASMR[categoria_asmr]]
+            if creador_asmr and modo_asmr == "creadores":
+                rejilla_asmr.controls.insert(0, _tarjeta_asmr(
+                    "Todos sus vídeos", "Mezcla del creador", "", ft.Icons.PLAY_CIRCLE_ROUNDED))
+
+    def _refrescar_asmr():
+        nonlocal cargando_fotos
+        _pintar_asmr()
+        page.update()
+        if modo_asmr == "creadores" and not cargando_fotos and any(c not in fotos_asmr for c in CREADORES_ASMR):
+            cargando_fotos = True
+            page.run_task(_cargar_fotos)
+
+    def _elegir_modo_asmr(modo):
+        nonlocal modo_asmr, creador_asmr
+        modo_asmr, creador_asmr = modo, None
+        _refrescar_asmr()
+
+    def _elegir_creador(nombre):
+        nonlocal creador_asmr
+        creador_asmr = nombre
+        _refrescar_asmr()
 
     def _elegir_categoria_asmr(c):
         nonlocal categoria_asmr
         categoria_asmr = c
-        _pintar_asmr()
-        page.update()
+        _refrescar_asmr()
+
+    def _apagado_asmr(minutos):
+        poner_apagado(minutos)
+        _refrescar_asmr()
 
     def _asmr_sorpresa(e=None):
+        nonlocal creador_asmr
+        if modo_asmr == "creadores" and not creador_asmr:
+            creador_asmr = random.choice(CREADORES_ASMR)
+            _refrescar_asmr()
         nombre, _, terminos, _ = random.choice(CATEGORIAS_ASMR[categoria_asmr])
         page.run_task(_poner_asmr, nombre, terminos)
 
+    txt_creador_asmr.on_change = lambda e: _refrescar_asmr()
     _pintar_asmr()
     vista_asmr = ft.Column(expand=True, spacing=4, controls=[
         ft.Container(
             padding=ft.Padding.only(left=10, right=10, top=8),
             content=ft.Column(spacing=6, controls=[
                 ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
-                    sw_asmr_es,
-                    ft.TextButton("Sorpréndeme", icon=ft.Icons.CASINO_ROUNDED, on_click=_asmr_sorpresa),
+                    fila_modo_asmr,
+                    ft.IconButton(ft.Icons.CASINO_ROUNDED, tooltip="Sorpréndeme", on_click=_asmr_sorpresa),
                 ]),
+                fila_apagado_asmr,
+                txt_creador_asmr,
+                fila_creador_asmr,
                 fila_categorias_asmr,
             ]),
         ),
@@ -8533,6 +8816,8 @@ def main(page: ft.Page):
             generar_sugerencias_historial()
         elif idx == 6:
             actualizar_vista_coche()
+        elif idx == 7:
+            _pintar_asmr()
         page.update()
 
     tabs = ft.Tabs(
@@ -9539,6 +9824,32 @@ def main(page: ft.Page):
 
 
 
+    async def _vigilar_salidas_audio():
+        """Pregunta a Android qué auriculares hay; si desaparecen todos, pausa."""
+        # Cableados (3, 4, 22), Bluetooth (8, 26, 27) y audífonos (23)
+        tipos_auricular = {3, 4, 8, 22, 23, 26, 27}
+        try:
+            import jnius
+            app = jnius.autoclass("android.app.ActivityThread").currentApplication()
+            gestor = jnius.cast("android.media.AudioManager", app.getSystemService("audio"))
+
+            def _hay_auriculares():
+                return any(d.getType() in tipos_auricular for d in gestor.getDevices(2))
+
+            habia = _hay_auriculares()
+        except Exception as ex:
+            _aviso(f"No puedo detectar los auriculares: {str(ex)[:90]}")
+            return
+        while True:
+            await asyncio.sleep(0.4)
+            try:
+                hay = _hay_auriculares()
+                if habia and not hay:
+                    await _pausar_por_desconexion_auriculares()
+                habia = hay
+            except Exception:
+                pass
+
     async def inicializar_app():
         limpiar_temporales_stream()
         _cargar_ajustes()
@@ -9650,7 +9961,8 @@ def main(page: ft.Page):
         # if await prefs.get("spotify_sp_dc"):
             # page.run_task(cargar_playlists_spotify)
         if es_android:
-            page.run_task(_vigilar_desconexion_bluetooth)       
+            page.run_task(_vigilar_desconexion_bluetooth)
+            page.run_task(_vigilar_salidas_audio)
         page.run_task(cargar_radios)
         if await _leer_sp_dc_guardado():
             lbl_estado_spotify.value = "Reconectando con Spotify..."
